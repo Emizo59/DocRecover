@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# PyInstaller build outputs & local shortcuts (built automatically in GitHub Releases)
+build/
+dist/
+*.spec
+*.lnk
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
