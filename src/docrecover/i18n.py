@@ -67,7 +67,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "type_word": "Word",
         "type_word_desc": ".docx, .doc",
         "type_excel": "Excel",
-        "type_excel_desc": ".xlsx, .xls",
+        "type_excel_desc": ".xlsx, .xls, .xlsm, .csv",
         "type_pdf": "PDF",
         "type_pdf_desc": ".pdf",
         "type_powerpoint": "PowerPoint",
@@ -76,10 +76,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "type_all_docs_desc": "Word, Excel, PDF & PowerPoint",
         # Step 3 CTA
         "btn_start_scan": "Start Scan",
+        "btn_start_search": "Search",
+        "filename_search_title": "Search by Filename (Optional)",
+        "filename_search_placeholder": "Enter exact or partial filename (e.g. sales and paymend 2026)...",
+        "filename_search_hint": "Case-insensitive. Exact spelling is preserved (no auto-correction). Leave empty to scan all documents.",
+        "ssd_trim_warning_title": "SSD / NVMe Drive Notice (TRIM Limitation)",
+        "ssd_trim_warning_body": (
+            "This is a solid-state drive (SSD). On SSDs, Windows TRIM may permanently erase deleted file data shortly after deletion. "
+            "Matching filenames may still appear in drive records even if their contents can no longer be recovered."
+        ),
         "btn_view_last_results": "View Results ({count})",
         "home_hint_select_drive": "Select a drive above to begin.",
         "home_hint_select_type": "Select at least one document type.",
         "home_hint_ready": "Ready to scan {drive} for {types}.",
+        "home_hint_ready_query": "Ready to search {drive} for \"{query}\" ({types}).",
         # Admin elevation friendly prompt
         "admin_prompt_title": "Allow Full Drive Scanning?",
         "admin_prompt_body": (
@@ -104,10 +114,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         # Scan stages (plain language)
         "stage_preparing": "Preparing read-only drive access...",
         "stage_recycle_bin": "Checking Recycle Bin...",
-        "stage_deleted_records": "Scanning deleted file records...",
-        "stage_validating": "Checking file health and readability...",
-        "stage_deep_carving": "Searching drive for lost documents...",
-        "stage_finishing": "Organizing discovered files...",
+        "stage_active_search": "Searching accessible folders and AutoRecover locations...",
+        "stage_deleted_records": "Scanning filesystem records and folder indexes...",
+        "stage_validating": "Verifying file structure, workbook sheets, and readability...",
+        "stage_deep_carving": "Deep searching drive for recoverable document content...",
+        "stage_finishing": "Organizing discovered candidates...",
         # Scan completion notices
         "scan_cancelled_title": "Scan Stopped",
         "scan_cancelled_with_files": "The scan was stopped early. {count} file(s) were already found and are ready to review.",
@@ -119,6 +130,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         # Results View (Step 4)
         "results_title": "Scan Results",
         "results_subtitle": "{count} document(s) found on {drive}",
+        "results_subtitle_query": "{count} candidate(s) found on {drive} for \"{query}\"",
         "results_empty_title": "No Deleted Documents Found",
         "results_empty_subtitle": (
             "No matching deleted documents were found on {drive}. "
@@ -144,13 +156,39 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         # Table headers
         "col_select": "",
         "col_filename": "Filename",
+        "col_ext": "Ext",
         "col_type": "File Type",
         "col_size": "Size",
+        "col_method": "Recovery Method",
         "col_status": "Recovery Status",
         "col_integrity": "Integrity",
-        "col_location": "Original Location",
+        "col_confidence": "Confidence",
+        "col_location": "Original Path",
         "col_actions": "Preview",
         "location_unknown": "Original folder unknown",
+        "filename_unknown_hint": "(Original filename unknown)",
+        "preview_unavailable_btn": "Unavailable",
+        # 5 Match classifications
+        "match_exact_name_and_content": "Exact Match + Content",
+        "match_matching_name_no_content": "Name Found (No Content)",
+        "match_content_unknown_name": "Content Only (No Name)",
+        "match_partial_recovery": "Partial Recovery",
+        "match_invalid_or_corrupted": "Invalid / Corrupted",
+        # Confidence levels
+        "conf_high": "High",
+        "conf_medium": "Medium",
+        "conf_low": "Low",
+        "conf_metadata_only": "Name Only",
+        "conf_none": "None",
+        # Recovery methods
+        "method_recycle_bin": "Recycle Bin",
+        "method_active_fs": "Directory Entry",
+        "method_ntfs": "NTFS Deleted MFT",
+        "method_ntfs_index": "NTFS Folder Index",
+        "method_fat32": "FAT32 Directory",
+        "method_exfat": "exFAT Directory",
+        "method_carved": "Deep Content Carve",
+        "method_unknown": "Drive Scan",
         # Recovery statuses & integrity labels
         "status_fully_recovered": "Fully Recovered",
         "status_partially_recovered": "Partially Recovered",
@@ -162,6 +200,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "val_ooxml_valid": "Document structure and contents are complete and readable.",
         "val_ooxml_partial": "Some parts of the document are readable, but part of the file was damaged or overwritten.",
         "val_ooxml_invalid": "File data appears overwritten or corrupted and cannot be opened.",
+        "val_excel_valid": "Excel workbook verified ({sheets} sheet(s), {cells} cell(s), {formulas} formula(s)).",
+        "val_excel_partial": "Excel workbook partially readable ({sheets} sheet(s), {cells} cell(s)), but some parts are damaged.",
+        "val_csv_valid": "CSV table verified ({rows} row(s), {cols} column(s)).",
+        "val_csv_invalid": "CSV data appears corrupted or unreadable.",
+        "val_no_content": "Matching filename found in filesystem records, but its file data is missing, zeroed, or overwritten.",
+        "preview_unavailable_no_content": "The matching filename was found in filesystem metadata, but its file data is no longer available on disk (for example, cleared by SSD TRIM or overwritten).",
         "val_pdf_valid": "PDF structure verified ({pages} page(s) readable).",
         "val_pdf_valid_encrypted": "Password-protected PDF structure verified and intact.",
         "val_pdf_partial": "PDF header found with partial content, but the file is incomplete or truncated.",
@@ -201,12 +245,21 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "recover_dest_placeholder": "Click 'Choose Folder...' to select where to save recovered files",
         "recover_btn_browse": "Choose Folder...",
         "recover_quick_drives_label": "Recommended safe drives (different physical drive):",
-        "recover_same_drive_title": "Warning: Same Physical Drive Detected!",
+        "recover_same_drive_title": "Blocked: Same Physical Drive Detected!",
         "recover_same_drive_body": (
             "The selected folder is on the same physical drive as {source}. "
-            "Saving recovered files to the same drive can permanently overwrite deleted data and reduce recovery quality. "
-            "Please choose a folder on a different drive (such as another disk or a USB flash drive)."
+            "To protect your deleted data from permanent overwriting, saving onto the source physical drive is blocked. "
+            "Please choose a folder on a different physical drive (such as another disk or a USB flash drive)."
         ),
+        "recover_conflict_title": "Existing File(s) Found in Destination",
+        "recover_conflict_body": (
+            "{count} file(s) with the same name already exist in the destination folder.\n\n"
+            "• Keep Both (Recommended): Saves recovered files with a new numbered name so nothing is overwritten.\n"
+            "• Overwrite Existing: Replaces the existing files in the destination folder."
+        ),
+        "btn_keep_both": "Keep Both (Recommended)",
+        "btn_overwrite_existing": "Overwrite Existing",
+        "err_no_content": "No recoverable file data exists for this metadata-only record.",
         "recover_low_space_title": "Not Enough Free Space",
         "recover_low_space_body": (
             "The destination drive only has {free} available, but {needed} is needed. "
@@ -356,7 +409,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "type_word": "Word (وورد)",
         "type_word_desc": ".docx, .doc",
         "type_excel": "Excel (إكسل)",
-        "type_excel_desc": ".xlsx, .xls",
+        "type_excel_desc": ".xlsx, .xls, .xlsm, .csv",
         "type_pdf": "PDF",
         "type_pdf_desc": ".pdf",
         "type_powerpoint": "PowerPoint (باوربوينت)",
@@ -365,10 +418,20 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "type_all_docs_desc": "Word و Excel و PDF و PowerPoint",
         # Step 3 CTA
         "btn_start_scan": "بدء الفحص",
+        "btn_start_search": "بحث",
+        "filename_search_title": "البحث باسم ملف محدد (اختياري)",
+        "filename_search_placeholder": "أدخل اسم الملف الكامل أو الجزئي (مثال: sales and paymend 2026)...",
+        "filename_search_hint": "غير حساس لحالة الأحرف مع الحفاظ التام على التهجئة الأصلية دون تصحيح تلقائي. اتركه فارغاً لفحص جميع المستندات.",
+        "ssd_trim_warning_title": "تنبيه قرص SSD / NVMe (قيود خاصية TRIM)",
+        "ssd_trim_warning_body": (
+            "هذا القرص من نوع SSD. على أقراص SSD قد تقوم خاصية TRIM في ويندوز بمسح بيانات الملفات المحذوفة نهائياً بعد الحذف بفترة قصيرة. "
+            "قد يظل اسم الملف ظاهراً في سجلات القرص حتى إذا لم يعد محتواه قابلاً للاستعادة."
+        ),
         "btn_view_last_results": "عرض النتائج ({count})",
         "home_hint_select_drive": "اختر قرصاً من الأعلى للبدء.",
         "home_hint_select_type": "اختر نوع ملف واحد على الأقل.",
         "home_hint_ready": "جاهز لفحص {drive} بحثاً عن {types}.",
+        "home_hint_ready_query": "جاهز للبحث في {drive} عن «{query}» ({types}).",
         # Admin elevation friendly prompt
         "admin_prompt_title": "السماح بالفحص الكامل للقرص؟",
         "admin_prompt_body": (
@@ -393,10 +456,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         # Scan stages
         "stage_preparing": "تجهيز القراءة الآمنة للقرص...",
         "stage_recycle_bin": "فحص سلة المحذوفات...",
-        "stage_deleted_records": "فحص سجلات الملفات المحذوفة...",
-        "stage_validating": "التحقق من سلامة الملفات وقابليتها للقراءة...",
-        "stage_deep_carving": "البحث العميق عن المستندات المفقودة...",
-        "stage_finishing": "تنظيم الملفات المكتشفة...",
+        "stage_active_search": "البحث في المجلدات المتاحة ومجلدات الحفظ التلقائي...",
+        "stage_deleted_records": "فحص سجلات نظام الملفات وفهارس المجلدات...",
+        "stage_validating": "التحقق من بنية الملفات وأوراق العمل وقابليتها للقراءة...",
+        "stage_deep_carving": "البحث العميق في القرص عن محتوى المستندات القابلة للاستعادة...",
+        "stage_finishing": "تنظيم النتائج المكتشفة...",
         # Scan completion notices
         "scan_cancelled_title": "تم إيقاف الفحص",
         "scan_cancelled_with_files": "تم إيقاف الفحص مبكراً. تم العثور على {count} ملف وهي جاهزة للمراجعة.",
@@ -407,6 +471,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         # Results View (Step 4)
         "results_title": "نتائج الفحص",
         "results_subtitle": "تم العثور على {count} مستند في {drive}",
+        "results_subtitle_query": "تم العثور على {count} نتيجة في {drive} للبحث عن «{query}»",
         "results_empty_title": "لم يتم العثور على مستندات محذوفة",
         "results_empty_subtitle": (
             "لم يتم العثور على مستندات محذوفة مطابقة في {drive}. "
@@ -432,13 +497,39 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         # Table headers
         "col_select": "",
         "col_filename": "اسم الملف",
+        "col_ext": "الامتداد",
         "col_type": "نوع الملف",
         "col_size": "الحجم",
+        "col_method": "طريقة الاستعادة",
         "col_status": "حالة الاستعادة",
         "col_integrity": "السلامة",
-        "col_location": "الموقع الأصلي",
+        "col_confidence": "مستوى الثقة",
+        "col_location": "المسار الأصلي",
         "col_actions": "معاينة",
         "location_unknown": "المجلد الأصلي غير معروف",
+        "filename_unknown_hint": "(الاسم الأصلي غير معروف)",
+        "preview_unavailable_btn": "غير متاحة",
+        # 5 Match classifications
+        "match_exact_name_and_content": "الاسم والمحتوى مستعادان",
+        "match_matching_name_no_content": "الاسم موجود (بلا محتوى)",
+        "match_content_unknown_name": "محتوى فقط (بلا اسم)",
+        "match_partial_recovery": "استعادة جزئية",
+        "match_invalid_or_corrupted": "ملف تالف أو غير صالح",
+        # Confidence levels
+        "conf_high": "عالية",
+        "conf_medium": "متوسطة",
+        "conf_low": "منخفضة",
+        "conf_metadata_only": "الاسم فقط",
+        "conf_none": "لا توجد",
+        # Recovery methods
+        "method_recycle_bin": "سلة المحذوفات",
+        "method_active_fs": "سجل مجلد حالي",
+        "method_ntfs": "سجل NTFS محذوف",
+        "method_ntfs_index": "فهرس مجلد NTFS",
+        "method_fat32": "سجل FAT32",
+        "method_exfat": "سجل exFAT",
+        "method_carved": "استخراج عميق للمحتوى",
+        "method_unknown": "فحص القرص",
         # Statuses & integrity
         "status_fully_recovered": "مستعاد بالكامل",
         "status_partially_recovered": "مستعاد جزئياً",
@@ -450,6 +541,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "val_ooxml_valid": "بنية المستند ومحتواه سليمان وقابلان للقراءة بالكامل.",
         "val_ooxml_partial": "بعض أجزاء المستند قابلة للقراءة، لكن جزءاً منه تالف أو تم الكتابة فوقه.",
         "val_ooxml_invalid": "يبدو أن بيانات الملف تالفة أو تم الكتابة فوقها ولا يمكن فتحه.",
+        "val_excel_valid": "تم التحقق من مصنف Excel ({sheets} ورقة، {cells} خلية، {formulas} معادلة).",
+        "val_excel_partial": "مصنف Excel قابل للقراءة جزئياً ({sheets} ورقة، {cells} خلية)، لكن بعض أجزائه تالفة.",
+        "val_csv_valid": "تم التحقق من جدول CSV ({rows} صف، {cols} عمود).",
+        "val_csv_invalid": "يبدو أن بيانات CSV تالفة أو غير قابلة للقراءة.",
+        "val_no_content": "تم العثور على اسم الملف المطابق في سجلات القرص، لكن بياناته مفقودة أو تم مسحها أو الكتابة فوقها.",
+        "preview_unavailable_no_content": "تم العثور على اسم الملف المطابق في بيانات النظام، لكن بيانات الملف لم تعد موجودة على القرص (بسبب TRIM على SSD أو الكتابة فوقها).",
         "val_pdf_valid": "تم التحقق من سلامة ملف PDF ({pages} صفحة قابلة للقراءة).",
         "val_pdf_valid_encrypted": "تم التحقق من سلامة ملف PDF المحمي بكلمة مرور وهو سليم.",
         "val_pdf_partial": "تم العثور على بداية ملف PDF ومحتوى جزئي، لكن الملف غير مكتمل.",
@@ -489,12 +586,21 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "recover_dest_placeholder": "انقر على «اختيار مجلد...» لتحديد مكان حفظ الملفات المستعادة",
         "recover_btn_browse": "اختيار مجلد...",
         "recover_quick_drives_label": "أقراص آمنة موصى بها (قرص فعلي مختلف):",
-        "recover_same_drive_title": "تحذير: نفس القرص الفعلي!",
+        "recover_same_drive_title": "ممنوع: نفس القرص الفعلي!",
         "recover_same_drive_body": (
             "المجلد المختار يقع على نفس القرص الفعلي للقرص المصدر {source}. "
-            "حفظ الملفات المستعادة على نفس القرص قد يؤدي إلى الكتابة فوق الملفات المحذوفة وفقدانها نهائياً. "
-            "يُرجى اختيار مجلد على قرص آخر (مثل قرص مختلف أو ذاكرة USB)."
+            "لحماية بياناتك المحذوفة من التلف الدائم، تم منع الحفظ على القرص المصدر. "
+            "يُرجى اختيار مجلد على قرص فعلي آخر (مثل قرص مختلف أو ذاكرة USB)."
         ),
+        "recover_conflict_title": "توجد ملفات بنفس الاسم في مجلد الوجهة",
+        "recover_conflict_body": (
+            "يوجد بالفعل {count} ملف بنفس الاسم داخل مجلد الحفظ.\n\n"
+            "• الاحتفاظ بالاثنين (موصى به): يحفظ الملفات المستعادة باسم مرقّم جديد دون استبدال أي ملف حالي.\n"
+            "• استبدال الملفات الحالية: يستبدل الملفات الموجودة في مجلد الوجهة."
+        ),
+        "btn_keep_both": "الاحتفاظ بالاثنين (موصى به)",
+        "btn_overwrite_existing": "استبدال الملفات الحالية",
+        "err_no_content": "لا توجد بيانات قابلة للاستعادة لهذا السجل (تم العثور على الاسم فقط).",
         "recover_low_space_title": "مساحة حرة غير كافية",
         "recover_low_space_body": (
             "القرص الوجهة يحتوي على {free} متاحة فقط، بينما المطلوب {needed}. "

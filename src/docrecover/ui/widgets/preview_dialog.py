@@ -83,9 +83,14 @@ class PreviewDialog(QDialog):
         loc_str = candidate.original_location or translator.t("location_unknown")
         if candidate.original_location and translator.is_rtl:
             loc_str = ltr_isolate(loc_str)
+        method_str = translator.t(
+            f"method_{candidate.discovery_method}" if candidate.discovery_method else "method_unknown"
+        )
+        conf_str = translator.t(f"conf_{candidate.confidence.value}")
         sub_lbl = QLabel(
-            f"{translator.t(f'type_{candidate.category.value}')}  •  "
-            f"{translator.format_bytes(candidate.size_bytes)}  •  {loc_str}"
+            f"{translator.t(f'type_{candidate.category.value}')} (.{candidate.extension})  •  "
+            f"{translator.format_bytes(candidate.size_bytes)}  •  {method_str}  •  "
+            f"{translator.t('col_confidence')}: {conf_str}  •  {loc_str}"
         )
         sub_lbl.setObjectName("Subtitle")
         title_col.addWidget(fname_lbl)
@@ -196,7 +201,8 @@ class PreviewDialog(QDialog):
         # Footer: Select for Recovery checkbox + Close
         footer = QHBoxLayout()
         self._select_cb = QCheckBox(translator.t("preview_select_checkbox"))
-        self._select_cb.setChecked(is_selected)
+        self._select_cb.setEnabled(candidate.has_content)
+        self._select_cb.setChecked(is_selected and candidate.has_content)
         self._select_cb.toggled.connect(lambda chk: self.selection_toggled.emit(candidate.candidate_id, chk))
         footer.addWidget(self._select_cb)
         footer.addStretch(1)

@@ -31,7 +31,7 @@ class FileCategory(str, Enum):
 
 CATEGORY_EXTENSIONS: dict[FileCategory, tuple[str, ...]] = {
     FileCategory.WORD: ("docx", "doc"),
-    FileCategory.EXCEL: ("xlsx", "xls"),
+    FileCategory.EXCEL: ("xlsx", "xls", "xlsm", "csv"),
     FileCategory.PDF: ("pdf",),
     FileCategory.POWERPOINT: ("pptx", "ppt"),
 }
@@ -50,6 +50,35 @@ class RecoveryStatus(str, Enum):
     FULLY_RECOVERED = "fully_recovered"
     PARTIALLY_RECOVERED = "partially_recovered"
     INVALID = "invalid"
+
+
+class MatchClassification(str, Enum):
+    """Explicit 5-way distinction required for filename-targeted and general recovery."""
+
+    EXACT_NAME_AND_CONTENT = "exact_name_and_content"
+    MATCHING_NAME_NO_CONTENT = "matching_name_no_content"
+    CONTENT_UNKNOWN_NAME = "content_unknown_name"
+    PARTIAL_RECOVERY = "partial_recovery"
+    INVALID_OR_CORRUPTED = "invalid_or_corrupted"
+
+
+class ConfidenceLevel(str, Enum):
+    """Confidence indicator for candidate identity and recoverability."""
+
+    HIGH = "high"
+    MEDIUM = "medium"
+    LOW = "low"
+    METADATA_ONLY = "metadata_only"
+    NONE = "none"
+
+
+class FilenameMatchKind(str, Enum):
+    """How a candidate's filename relates to the user's requested search query."""
+
+    NONE = "none"
+    EXACT = "exact"
+    PARTIAL = "partial"
+    METADATA_EVIDENCE = "metadata_evidence"
 
 
 class DriveMediaType(str, Enum):
@@ -94,6 +123,10 @@ class DriveInfo:
         return min(1.0, max(0.0, self.used_bytes / self.total_bytes))
 
     @property
+    def is_ssd(self) -> bool:
+        return self.media_type in (DriveMediaType.NVME_SSD, DriveMediaType.SSD)
+
+    @property
     def device_path(self) -> str:
         if self.is_image_file:
             return self.root_path
@@ -105,7 +138,7 @@ class DriveInfo:
 class DataSource:
     """Describes how to read a candidate file's bytes strictly read-only."""
 
-    kind: str  # "file" | "memory" | "runs"
+    kind: str  # "file" | "memory" | "runs" | "none"
     path: str = ""  # File path (for kind="file") or device/image path (for kind="runs")
     data: Optional[bytes] = None  # Resident bytes (for kind="memory")
     runs: tuple[tuple[int, int], ...] = ()  # (byte_offset, byte_length), offset=-1 means sparse zeros
@@ -122,11 +155,15 @@ class ValidationResult:
     summary_params: dict[str, object] = field(default_factory=dict)
     detected_category: Optional[FileCategory] = None
     detected_extension: str = ""
+    sheet_names: tuple[str, ...] = ()
+    cell_count: int = 0
+    formula_count: int = 0
+    internal_metadata_text: str = ""  # Extracted docProps/core.xml / workbook metadata for reliable evidence
 
 
 @dataclass(slots=True)
 class RecoveredFile:
-    """A discovered deleted document candidate."""
+    """A discovered document candidate (deleted, active matching, metadata-only, or carved)."""
 
     candidate_id: str
     filename: str
@@ -139,9 +176,17 @@ class RecoveredFile:
     integrity_summary_params: dict[str, object] = field(default_factory=dict)
     original_location: str = ""  # Empty if unknown (e.g. deep carved)
     deleted_time: Optional[datetime] = None
-    discovery_method: str = ""  # "recycle_bin" | "ntfs" | "fat32" | "exfat" | "carved"
+    # "recycle_bin" | "active_fs" | "ntfs" | "ntfs_index" | "fat32" | "exfat" | "carved"
+    discovery_method: str = ""
     source: DataSource = field(default_factory=lambda: DataSource(kind="memory", data=b""))
     dedup_key: str = ""
+    match_kind: FilenameMatchKind = FilenameMatchKind.NONE
+    match_classification: MatchClassification = MatchClassification.EXACT_NAME_AND_CONTENT
+    confidence: ConfidenceLevel = ConfidenceLevel.HIGH
+    preview_available: bool = True
+    has_content: bool = True
+    sheet_names: tuple[str, ...] = ()
+    evidence_note: str = ""  # Internal metadata match snippet when reliable evidence exists
 
 
 @dataclass(slots=True)
@@ -150,6 +195,7 @@ class ScanConfig:
 
     drive: DriveInfo
     categories: tuple[FileCategory, ...] = ALL_CATEGORIES
+    filename_query: str = ""  # Case-insensitive exact/partial target filename (NEVER autocorrected)
     deep_scan: bool = False  # Optional deep raw carving pass
     include_invalid: bool = True
     max_carve_size_mb: int = 50
@@ -184,6 +230,7 @@ class ScanSummary:
     used_admin_raw_access: bool = False
     limited_permissions_notice: bool = False
     deep_scan_ran: bool = False
+    filename_query: str = ""
     error_key: str = ""
     error_detail: str = ""
 

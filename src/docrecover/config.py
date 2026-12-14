@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 
 APP_NAME = "DocRecover"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # Target public GitHub repository ("owner/repo") used by the automatic update system.
 # Can be overridden with DOCRECOVER_GITHUB_REPO for testing or custom forks.

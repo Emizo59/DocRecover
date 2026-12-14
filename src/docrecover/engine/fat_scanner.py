@@ -1,4 +1,4 @@
-"""Pure-Python, strictly read-only FAT32 and exFAT deleted-document scanners."""
+"""Pure-Python, strictly read-only FAT32 and exFAT scanners (deleted + active filename search)."""
 
 from __future__ import annotations
 
@@ -8,9 +8,16 @@ from collections import deque
 from pathlib import Path
 from typing import Callable, Optional
 
+from docrecover.engine.filename_matcher import classify_candidate, match_filename, normalize_query
 from docrecover.engine.raw_volume import RawVolumeReader, read_data_source
 from docrecover.engine.validator import validate_document_bytes
-from docrecover.models import DataSource, FileCategory, RecoveredFile
+from docrecover.models import (
+    DataSource,
+    FileCategory,
+    FilenameMatchKind,
+    RecoveredFile,
+    RecoveryStatus,
+)
 
 _MAX_VALIDATE_BYTES = 64 * 1024 * 1024
 _MAX_DOC_BYTES = 256 * 1024 * 1024
@@ -25,7 +32,6 @@ def is_fat32_boot_sector(boot: bytes) -> bool:
         return False
     if boot[82:90] == b"FAT32   ":
         return True
-    # Fallback structural check
     bytes_per_sec = struct.unpack_from("<H", boot, 11)[0]
     fat_sz_16 = struct.unpack_from("<H", boot, 22)[0]
     fat_sz_32 = struct.unpack_from("<I", boot, 36)[0]
@@ -35,7 +41,6 @@ def is_fat32_boot_sector(boot: bytes) -> bool:
 def _decode_sfn(entry: bytes) -> str:
     base = entry[0:8].decode("ascii", errors="ignore").rstrip(" ")
     ext = entry[8:11].decode("ascii", errors="ignore").rstrip(" ")
-    # Replace deleted first-byte marker 0xE5 with '_'
     if entry[0] == 0xE5:
         base = "_" + base[1:]
     return f"{base}.{ext}" if ext else base
@@ -57,11 +62,12 @@ def scan_fat32_deleted(
     drive_root: str,
     categories: set[FileCategory],
     include_invalid: bool = True,
+    filename_query: str = "",
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[int, int], None]] = None,
     on_found: Optional[Callable[[RecoveredFile], None]] = None,
 ) -> list[RecoveredFile]:
-    """Scan FAT32 directory tree for deleted documents (0xE5 entries + LFN reconstruction)."""
+    """Scan FAT32 directory tree for deleted documents (and active matching files when filename_query is set)."""
     boot = reader.read_at(0, 512)
     if not is_fat32_boot_sector(boot):
         return []
@@ -77,6 +83,7 @@ def scan_fat32_deleted(
     fat_offset = reserved_sectors * bytes_per_sector
     data_start_offset = (reserved_sectors + num_fats * fat_size_sectors) * bytes_per_sector
     reader.sector_size = bytes_per_sector
+    has_query = bool(normalize_query(filename_query))
 
     def cluster_offset(c: int) -> int:
         return data_start_offset + (c - 2) * cluster_size
@@ -87,6 +94,19 @@ def scan_fat32_deleted(
         if len(raw) < 4:
             return 0x0FFFFFF8
         return struct.unpack_from("<I", raw, 0)[0] & 0x0FFFFFFF
+
+    def build_active_runs(start_c: int, size_bytes: int) -> tuple[tuple[int, int], ...]:
+        runs: list[tuple[int, int]] = []
+        curr = start_c
+        visited: set[int] = set()
+        remaining = size_bytes
+        while 2 <= curr < 0x0FFFFFF8 and curr not in visited and remaining > 0:
+            visited.add(curr)
+            take = min(cluster_size, remaining)
+            runs.append((cluster_offset(curr), take))
+            remaining -= take
+            curr = next_cluster(curr)
+        return tuple(runs) if runs else ((cluster_offset(start_c), size_bytes),)
 
     def read_cluster_chain(start_c: int, max_clusters: int = 256) -> bytes:
         chunks: list[bytes] = []
@@ -125,11 +145,10 @@ def scan_fat32_deleted(
                 break
             attr = entry[11]
             if attr == 0x0F:
-                # LFN entry (for both active and deleted 0xE5 sequences)
                 lfn_parts.insert(0, _extract_lfn_piece(entry))
                 continue
 
-            if attr & 0x08:  # Volume label
+            if attr & 0x08:
                 lfn_parts.clear()
                 continue
 
@@ -152,28 +171,58 @@ def scan_fat32_deleted(
                     queue.append((start_clus, sub_path))
                 continue
 
-            if not is_deleted or start_clus < 2 or file_size == 0 or file_size > _MAX_DOC_BYTES:
+            if not is_deleted and not has_query:
+                continue
+
+            mk = match_filename(name, filename_query) if has_query else FilenameMatchKind.NONE
+            if has_query and mk == FilenameMatchKind.NONE:
                 continue
 
             ext = Path(name).suffix.lower().lstrip(".")
             cat = FileCategory.from_extension(ext)
-            if cat is None or cat not in categories:
+            if cat is None:
+                if not has_query:
+                    continue
+                cat = FileCategory.EXCEL
+            if cat not in categories:
                 continue
 
-            # FAT entries are zeroed on delete, so read contiguous byte run from start_clus
+            if start_clus < 2 or file_size == 0 or file_size > _MAX_DOC_BYTES:
+                if has_query and mk != FilenameMatchKind.NONE:
+                    cand = RecoveredFile(
+                        candidate_id=f"fat32_meta_{uuid.uuid4().hex[:12]}",
+                        filename=name,
+                        category=cat,
+                        extension=ext,
+                        size_bytes=min(file_size, _MAX_DOC_BYTES),
+                        status=RecoveryStatus.INVALID,
+                        integrity_score=0,
+                        integrity_summary_key="val_no_content",
+                        original_location=dir_path.rstrip("\\") or drive_root,
+                        discovery_method="fat32" if is_deleted else "active_fs",
+                        source=DataSource(kind="none", real_size=0),
+                        dedup_key=f"fat32_meta:{dir_path.lower()}\\{name.lower()}",
+                        match_kind=mk,
+                        has_content=False,
+                    )
+                    mc, conf, prev_ok = classify_candidate(cand, filename_query)
+                    cand.match_classification = mc
+                    cand.confidence = conf
+                    cand.preview_available = prev_ok
+                    results.append(cand)
+                    if on_found:
+                        on_found(cand)
+                continue
+
             byte_off = cluster_offset(start_clus)
-            source = DataSource(
-                kind="runs",
-                path=reader.path,
-                runs=((byte_off, file_size),),
-                real_size=file_size,
-            )
+            runs = ((byte_off, file_size),) if is_deleted else build_active_runs(start_clus, file_size)
+            source = DataSource(kind="runs", path=reader.path, runs=runs, real_size=file_size)
             sample = read_data_source(source, max_bytes=_MAX_VALIDATE_BYTES, reader=reader)
             val = validate_document_bytes(sample, expected_ext=ext, expected_category=cat)
-            if not include_invalid and val.status.value == "invalid":
+            if not include_invalid and val.status == RecoveryStatus.INVALID and mk == FilenameMatchKind.NONE:
                 continue
 
-            candidate = RecoveredFile(
+            cand = RecoveredFile(
                 candidate_id=f"fat32_{uuid.uuid4().hex[:12]}",
                 filename=name,
                 category=val.detected_category or cat,
@@ -184,13 +233,20 @@ def scan_fat32_deleted(
                 integrity_summary_key=val.summary_key,
                 integrity_summary_params=val.summary_params,
                 original_location=dir_path.rstrip("\\") or drive_root,
-                discovery_method="fat32",
+                discovery_method="fat32" if is_deleted else "active_fs",
                 source=source,
                 dedup_key=f"fat32:{byte_off}:{file_size}",
+                match_kind=mk,
+                has_content=bool(sample),
+                sheet_names=val.sheet_names,
             )
-            results.append(candidate)
+            mc, conf, prev_ok = classify_candidate(cand, filename_query)
+            cand.match_classification = mc
+            cand.confidence = conf
+            cand.preview_available = prev_ok
+            results.append(cand)
             if on_found:
-                on_found(candidate)
+                on_found(cand)
 
     return results
 
@@ -200,11 +256,12 @@ def scan_exfat_deleted(
     drive_root: str,
     categories: set[FileCategory],
     include_invalid: bool = True,
+    filename_query: str = "",
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[int, int], None]] = None,
     on_found: Optional[Callable[[RecoveredFile], None]] = None,
 ) -> list[RecoveredFile]:
-    """Scan exFAT directory tree for deleted documents (entry types 0x05 / 0x40 / 0x41)."""
+    """Scan exFAT directory tree for deleted documents (and active matching files when filename_query is set)."""
     boot = reader.read_at(0, 512)
     if not is_exfat_boot_sector(boot):
         return []
@@ -222,6 +279,7 @@ def scan_exfat_deleted(
     fat_offset = fat_offset_sec * bytes_per_sector
     heap_offset = cluster_heap_sec * bytes_per_sector
     reader.sector_size = bytes_per_sector
+    has_query = bool(normalize_query(filename_query))
 
     def cluster_offset(c: int) -> int:
         return heap_offset + (c - 2) * cluster_size
@@ -269,7 +327,6 @@ def scan_exfat_deleted(
             if etype == 0x00:
                 break
 
-            # Active file (0x85) or Deleted file (0x05)
             if etype in (0x85, 0x05):
                 is_deleted = etype == 0x05
                 sec_count = entry[1]
@@ -306,42 +363,86 @@ def scan_exfat_deleted(
                     queue.append((first_clus, no_fat_chain, data_length, dir_path.rstrip("\\") + "\\" + full_name))
                     continue
 
-                if is_deleted and not is_dir and first_clus >= 2 and 0 < data_length <= _MAX_DOC_BYTES:
-                    ext = Path(full_name).suffix.lower().lstrip(".")
-                    cat = FileCategory.from_extension(ext)
-                    if cat is None or cat not in categories:
-                        continue
+                if is_dir or (not is_deleted and not has_query):
+                    continue
 
-                    byte_off = cluster_offset(first_clus)
-                    source = DataSource(
-                        kind="runs",
-                        path=reader.path,
-                        runs=((byte_off, int(data_length)),),
-                        real_size=int(data_length),
-                    )
-                    sample = read_data_source(source, max_bytes=_MAX_VALIDATE_BYTES, reader=reader)
-                    val = validate_document_bytes(sample, expected_ext=ext, expected_category=cat)
-                    if not include_invalid and val.status.value == "invalid":
-                        continue
+                mk = match_filename(full_name, filename_query) if has_query else FilenameMatchKind.NONE
+                if has_query and mk == FilenameMatchKind.NONE:
+                    continue
 
-                    candidate = RecoveredFile(
-                        candidate_id=f"exfat_{uuid.uuid4().hex[:12]}",
-                        filename=full_name,
-                        category=val.detected_category or cat,
-                        extension=val.detected_extension or ext,
-                        size_bytes=int(data_length),
-                        status=val.status,
-                        integrity_score=val.integrity_score,
-                        integrity_summary_key=val.summary_key,
-                        integrity_summary_params=val.summary_params,
-                        original_location=dir_path.rstrip("\\") or drive_root,
-                        discovery_method="exfat",
-                        source=source,
-                        dedup_key=f"exfat:{byte_off}:{data_length}",
-                    )
-                    results.append(candidate)
-                    if on_found:
-                        on_found(candidate)
+                ext = Path(full_name).suffix.lower().lstrip(".")
+                cat = FileCategory.from_extension(ext)
+                if cat is None:
+                    if not has_query:
+                        continue
+                    cat = FileCategory.EXCEL
+                if cat not in categories:
+                    continue
+
+                if first_clus < 2 or data_length == 0 or data_length > _MAX_DOC_BYTES:
+                    if has_query and mk != FilenameMatchKind.NONE:
+                        cand = RecoveredFile(
+                            candidate_id=f"exfat_meta_{uuid.uuid4().hex[:12]}",
+                            filename=full_name,
+                            category=cat,
+                            extension=ext,
+                            size_bytes=min(int(data_length), _MAX_DOC_BYTES),
+                            status=RecoveryStatus.INVALID,
+                            integrity_score=0,
+                            integrity_summary_key="val_no_content",
+                            original_location=dir_path.rstrip("\\") or drive_root,
+                            discovery_method="exfat" if is_deleted else "active_fs",
+                            source=DataSource(kind="none", real_size=0),
+                            dedup_key=f"exfat_meta:{dir_path.lower()}\\{full_name.lower()}",
+                            match_kind=mk,
+                            has_content=False,
+                        )
+                        mc, conf, prev_ok = classify_candidate(cand, filename_query)
+                        cand.match_classification = mc
+                        cand.confidence = conf
+                        cand.preview_available = prev_ok
+                        results.append(cand)
+                        if on_found:
+                            on_found(cand)
+                    continue
+
+                byte_off = cluster_offset(first_clus)
+                source = DataSource(
+                    kind="runs",
+                    path=reader.path,
+                    runs=((byte_off, int(data_length)),),
+                    real_size=int(data_length),
+                )
+                sample = read_data_source(source, max_bytes=_MAX_VALIDATE_BYTES, reader=reader)
+                val = validate_document_bytes(sample, expected_ext=ext, expected_category=cat)
+                if not include_invalid and val.status == RecoveryStatus.INVALID and mk == FilenameMatchKind.NONE:
+                    continue
+
+                cand = RecoveredFile(
+                    candidate_id=f"exfat_{uuid.uuid4().hex[:12]}",
+                    filename=full_name,
+                    category=val.detected_category or cat,
+                    extension=val.detected_extension or ext,
+                    size_bytes=int(data_length),
+                    status=val.status,
+                    integrity_score=val.integrity_score,
+                    integrity_summary_key=val.summary_key,
+                    integrity_summary_params=val.summary_params,
+                    original_location=dir_path.rstrip("\\") or drive_root,
+                    discovery_method="exfat" if is_deleted else "active_fs",
+                    source=source,
+                    dedup_key=f"exfat:{byte_off}:{data_length}",
+                    match_kind=mk,
+                    has_content=bool(sample),
+                    sheet_names=val.sheet_names,
+                )
+                mc, conf, prev_ok = classify_candidate(cand, filename_query)
+                cand.match_classification = mc
+                cand.confidence = conf
+                cand.preview_available = prev_ok
+                results.append(cand)
+                if on_found:
+                    on_found(cand)
                 continue
 
             i += 1

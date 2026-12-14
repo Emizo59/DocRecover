@@ -94,10 +94,17 @@ class RecoveryWorker(QThread):
     progress_updated = Signal(int, int, str)  # current, total, filename
     recovery_finished = Signal(object)  # RecoveryReport
 
-    def __init__(self, candidates: list[RecoveredFile], destination_dir: str, parent=None) -> None:
+    def __init__(
+        self,
+        candidates: list[RecoveredFile],
+        destination_dir: str,
+        overwrite_existing: bool = False,
+        parent=None,
+    ) -> None:
         super().__init__(parent)
         self.candidates = candidates
         self.destination_dir = destination_dir
+        self.overwrite_existing = overwrite_existing
         self._cancel_event = threading.Event()
 
     def cancel(self) -> None:
@@ -112,6 +119,7 @@ class RecoveryWorker(QThread):
             destination_dir=self.destination_dir,
             cancel_check=self._cancel_event.is_set,
             progress_cb=on_prog,
+            overwrite_existing=self.overwrite_existing,
         )
         self.recovery_finished.emit(report)
 

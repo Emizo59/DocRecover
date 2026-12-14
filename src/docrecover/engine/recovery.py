@@ -131,13 +131,31 @@ def check_destination_safety(
     )
 
 
+def find_existing_conflicts(candidates: list[RecoveredFile], destination_dir: str) -> list[str]:
+    """Return list of candidate filenames that would collide with existing files in `destination_dir`."""
+    dest_path = Path(destination_dir)
+    if not dest_path.exists():
+        return []
+    conflicts: list[str] = []
+    for item in candidates:
+        safe_name = sanitize_filename(item.filename, fallback_ext=item.extension)
+        if (dest_path / safe_name).exists():
+            conflicts.append(safe_name)
+    return conflicts
+
+
 def recover_files(
     candidates: list[RecoveredFile],
     destination_dir: str,
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[int, int, str], None]] = None,
+    overwrite_existing: bool = False,
 ) -> RecoveryReport:
-    """Recover selected documents safely to `destination_dir` with collision-free naming."""
+    """Recover selected documents safely to `destination_dir`.
+
+    Never overwrites existing files unless `overwrite_existing=True` was explicitly approved by the user.
+    Never fabricates replacement data for metadata-only records.
+    """
     dest_path = Path(destination_dir)
     dest_path.mkdir(parents=True, exist_ok=True)
 
@@ -157,8 +175,18 @@ def recover_files(
             if progress_cb:
                 progress_cb(idx, total, item.filename)
 
+            if not item.has_content or item.source.kind == "none":
+                outcomes.append(
+                    FileRecoveryOutcome(
+                        candidate=item,
+                        success=False,
+                        error_key="err_no_content",
+                    )
+                )
+                continue
+
             safe_name = sanitize_filename(item.filename, fallback_ext=item.extension)
-            out_path = unique_destination_path(dest_path, safe_name)
+            out_path = (dest_path / safe_name) if overwrite_existing else unique_destination_path(dest_path, safe_name)
 
             try:
                 if item.source.kind == "file":

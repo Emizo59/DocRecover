@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 )
 
 from docrecover.engine.drives import is_same_physical_drive
-from docrecover.engine.recovery import check_destination_safety
+from docrecover.engine.recovery import check_destination_safety, find_existing_conflicts
 from docrecover.i18n import Translator, ltr_isolate
 from docrecover.models import (
     DestinationSafety,
@@ -43,7 +43,7 @@ from docrecover.ui.theme import ThemePalette
 class RecoverView(QWidget):
     """Handles Step 5: destination folder selection, safety warnings, recovery progress, and report."""
 
-    start_recovery_requested = Signal(object, str)  # (list[RecoveredFile], dest_dir)
+    start_recovery_requested = Signal(object, str, bool)  # (list[RecoveredFile], dest_dir, overwrite_existing)
     cancel_recovery_requested = Signal()
     back_to_results_requested = Signal()
     new_scan_requested = Signal()
@@ -493,7 +493,10 @@ class RecoverView(QWidget):
             self._same_drive_banner.setVisible(True)
 
         can_recover = True
-        if not safety.exists_or_creatable or not safety.is_writable:
+        if safety.is_same_physical_drive:
+            # Strictly never allow saving recovered data onto the same physical drive as the source!
+            can_recover = False
+        elif not safety.exists_or_creatable or not safety.is_writable:
             self._space_title.setText(self._tr.t("recover_not_writable_title"))
             self._space_body.setText(self._tr.t("recover_not_writable_body"))
             self._space_banner.setVisible(True)
@@ -509,7 +512,7 @@ class RecoverView(QWidget):
             )
             self._space_banner.setVisible(True)
             can_recover = False
-        elif not safety.is_same_physical_drive:
+        else:
             self._safe_label.setText(
                 self._tr.t("recover_safe_banner", free=self._tr.format_bytes(safety.available_bytes))
             )
@@ -522,20 +525,30 @@ class RecoverView(QWidget):
         if not dest or not self._selected_files or not self._safety:
             return
 
+        # Hard safety guard: never write onto source physical drive
         if self._safety.is_same_physical_drive:
-            box = QMessageBox(self)
-            box.setIcon(QMessageBox.Icon.Warning)
-            box.setWindowTitle(self._tr.t("recover_same_drive_confirm_title"))
-            box.setText(self._tr.t("recover_same_drive_confirm_body", source=self._format_source_drive()))
-            box.setLayoutDirection(Qt.LayoutDirection.RightToLeft if self._tr.is_rtl else Qt.LayoutDirection.LeftToRight)
-            choose_btn = box.addButton(self._tr.t("btn_choose_different_folder"), QMessageBox.ButtonRole.RejectRole)
-            cont_btn = box.addButton(self._tr.t("btn_continue_anyway"), QMessageBox.ButtonRole.AcceptRole)
-            box.setDefaultButton(choose_btn)
-            box.exec()
-            if box.clickedButton() != cont_btn:
-                return
+            return
 
-        self.start_recovery_requested.emit(list(self._selected_files), dest)
+        # Check for existing files in destination — never overwrite without explicit permission
+        overwrite_existing = False
+        conflicts = find_existing_conflicts(self._selected_files, dest)
+        if conflicts:
+            box = QMessageBox(self)
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle(self._tr.t("recover_conflict_title"))
+            box.setText(self._tr.t("recover_conflict_body", count=len(conflicts)))
+            box.setLayoutDirection(Qt.LayoutDirection.RightToLeft if self._tr.is_rtl else Qt.LayoutDirection.LeftToRight)
+            keep_btn = box.addButton(self._tr.t("btn_keep_both"), QMessageBox.ButtonRole.AcceptRole)
+            overwrite_btn = box.addButton(self._tr.t("btn_overwrite_existing"), QMessageBox.ButtonRole.DestructiveRole)
+            cancel_btn = box.addButton(self._tr.t("admin_prompt_cancel"), QMessageBox.ButtonRole.RejectRole)
+            box.setDefaultButton(keep_btn)
+            box.exec()
+            clicked = box.clickedButton()
+            if clicked == cancel_btn or clicked is None:
+                return
+            overwrite_existing = clicked == overwrite_btn
+
+        self.start_recovery_requested.emit(list(self._selected_files), dest, overwrite_existing)
 
     def _render_report(self) -> None:
         report = self._last_report

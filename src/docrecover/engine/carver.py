@@ -1,4 +1,4 @@
-"""Raw deep signature carver for PDF, OOXML (.docx/.xlsx/.pptx), and OLE2 (.doc/.xls/.ppt)."""
+"""Raw deep signature carver for PDF, OOXML (.docx/.xlsx/.xlsm/.pptx), and OLE2 (.doc/.xls/.ppt)."""
 
 from __future__ import annotations
 
@@ -6,6 +6,11 @@ import struct
 import uuid
 from typing import Callable, Optional
 
+from docrecover.engine.filename_matcher import (
+    classify_candidate,
+    match_internal_metadata,
+    normalize_query,
+)
 from docrecover.engine.raw_volume import RawVolumeReader
 from docrecover.engine.validator import (
     OLE2_MAGIC,
@@ -13,7 +18,13 @@ from docrecover.engine.validator import (
     parse_ole2_directory_names,
     validate_document_bytes,
 )
-from docrecover.models import DataSource, FileCategory, RecoveredFile
+from docrecover.models import (
+    DataSource,
+    FileCategory,
+    FilenameMatchKind,
+    RecoveredFile,
+    RecoveryStatus,
+)
 
 PDF_MAGIC = b"%PDF-"
 ZIP_EOCD_MAGIC = b"PK\x05\x06"
@@ -39,11 +50,9 @@ def _carve_pdf(
     head = reader.read_at(abs_offset, min(max_bytes, 64 * 1024))
     if len(head) < 16 or not head.startswith(PDF_MAGIC):
         return None
-    # Verify version digit like %PDF-1.x or %PDF-2.x
     if head[5:6] not in (b"1", b"2") or head[6:7] != b".":
         return None
 
-    # Read progressively in growing windows until %%EOF found
     window_size = min(max_bytes, 2 * 1024 * 1024)
     data = head if len(head) >= window_size else reader.read_at(abs_offset, window_size)
     eof_idx = data.rfind(b"%%EOF")
@@ -52,18 +61,15 @@ def _carve_pdf(
         eof_idx = data.rfind(b"%%EOF")
 
     if eof_idx >= 0:
-        end = min(len(data), eof_idx + 7)
-        # Include trailing \r\n if present
         if eof_idx + 5 < len(data) and data[eof_idx + 5 : eof_idx + 7] == b"\r\n":
             end = eof_idx + 7
         elif eof_idx + 5 < len(data) and data[eof_idx + 5 : eof_idx + 6] in (b"\n", b"\r"):
             end = eof_idx + 6
         else:
             end = eof_idx + 5
-        carved = data[:end]
+        carved = data[: min(len(data), end)]
         return carved, len(carved)
 
-    # Partial PDF without %%EOF: keep up to 1 MB or next signature
     next_pdf = data.find(PDF_MAGIC, 16)
     end = next_pdf if next_pdf > 0 else min(len(data), 1024 * 1024)
     return data[:end], end
@@ -79,7 +85,6 @@ def _carve_ooxml(
     if len(probe) < 64 or not probe.startswith(ZIP_MAGIC):
         return None
 
-    # Quick OOXML pre-filter: check first local entry name or Office XML markers
     lower_probe = probe.lower()
     if (
         b"[content_types].xml" not in lower_probe
@@ -90,7 +95,6 @@ def _carve_ooxml(
     ):
         return None
 
-    # Read up to 4 MB first (covers 95%+ of Office documents); expand if needed
     window = min(max_bytes, 4 * 1024 * 1024)
     data = reader.read_at(abs_offset, window)
     eocd_pos = _locate_zip_eocd(data)
@@ -106,12 +110,12 @@ def _carve_ooxml(
     else:
         carved = data[: min(len(data), 2 * 1024 * 1024)]
 
-    # Identify exact Office category
     lower_all = carved.lower()
     if b"word/document.xml" in lower_all or b"word/" in lower_all:
         cat, ext = FileCategory.WORD, "docx"
     elif b"xl/workbook.xml" in lower_all or b"xl/" in lower_all:
-        cat, ext = FileCategory.EXCEL, "xlsx"
+        is_macro = b"xl/vbaproject.bin" in lower_all or b"macroenabled" in lower_all
+        cat, ext = FileCategory.EXCEL, ("xlsm" if is_macro else "xlsx")
     elif b"ppt/presentation.xml" in lower_all or b"ppt/" in lower_all:
         cat, ext = FileCategory.POWERPOINT, "pptx"
     else:
@@ -123,16 +127,19 @@ def _carve_ooxml(
 
 
 def _locate_zip_eocd(data: bytes) -> int:
-    """Find the first plausible EOCD record in `data`."""
     pos = 0
     size = len(data)
     while pos < size:
         idx = data.find(ZIP_EOCD_MAGIC, pos)
         if idx < 0 or idx + 22 > size:
             return -1
-        # Validate central directory offset & size fit inside `idx`
         cd_size, cd_offset = struct.unpack_from("<II", data, idx + 12)
-        if cd_size > 0 and cd_offset + cd_size <= idx + 16:
+        if (
+            cd_size > 0
+            and cd_offset + cd_size <= idx + 16
+            and cd_offset + 4 <= idx
+            and data[cd_offset : cd_offset + 4] == b"PK\x01\x02"
+        ):
             return idx
         pos = idx + 4
     return -1
@@ -167,17 +174,30 @@ def _carve_ole2(
     return data, len(data), cat, ext
 
 
+def _offset_in_ranges(offset: int, ranges: list[tuple[int, int]]) -> bool:
+    for start, end in ranges:
+        if start <= offset < end:
+            return True
+    return False
+
+
 def carve_raw_volume(
     reader: RawVolumeReader,
     categories: set[FileCategory],
     max_file_size_mb: int = 50,
     include_invalid: bool = True,
+    filename_query: str = "",
     known_offsets: Optional[set[int]] = None,
+    known_ranges: Optional[list[tuple[int, int]]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
     progress_cb: Optional[Callable[[int, int], None]] = None,
     on_found: Optional[Callable[[RecoveredFile], None]] = None,
 ) -> list[RecoveredFile]:
-    """Scan raw volume bytes for deleted Word, Excel, PDF, and PowerPoint signatures."""
+    """Scan raw volume bytes for recoverable document signatures.
+
+    Never fabricates or assigns a target filename to an unverified carved file.
+    Inspects genuine internal workbook metadata (title/subject/sheet names) only when reliable evidence exists.
+    """
     total_bytes = reader.length
     if total_bytes <= 0:
         return []
@@ -187,6 +207,8 @@ def carve_raw_volume(
     want_ooxml = bool(categories & {FileCategory.WORD, FileCategory.EXCEL, FileCategory.POWERPOINT})
     want_ole2 = want_ooxml
     skip_offsets = known_offsets or set()
+    skip_ranges = known_ranges or []
+    has_query = bool(normalize_query(filename_query))
 
     chunk_size = 4 * 1024 * 1024
     overlap = 64
@@ -227,7 +249,7 @@ def carve_raw_volume(
                 break
 
             abs_off = pos + rel_off
-            if abs_off < last_carved_end or abs_off in skip_offsets:
+            if abs_off < last_carved_end or abs_off in skip_offsets or _offset_in_ranges(abs_off, skip_ranges):
                 continue
 
             carved_data: Optional[bytes] = None
@@ -253,11 +275,8 @@ def carve_raw_volume(
                 continue
 
             val = validate_document_bytes(carved_data, expected_ext=ext, expected_category=cat)
-            if val.status.value == "invalid":
-                if not include_invalid:
-                    continue
-                # Avoid spamming false-positive invalid ZIP/PDF fragments during raw carving
-                if val.integrity_score < 5:
+            if val.status == RecoveryStatus.INVALID:
+                if not include_invalid or val.integrity_score < 5:
                     continue
 
             carved_counter += 1
@@ -269,7 +288,16 @@ def carve_raw_volume(
                 FileCategory.PDF: "Recovered_PDF",
                 FileCategory.POWERPOINT: "Recovered_PowerPoint",
             }[final_cat]
+            # Always keep an honest unknown-name identifier — NEVER pretend we recovered the original filename!
             filename = f"{prefix}_{carved_counter:04d}.{final_ext}"
+
+            mk = FilenameMatchKind.NONE
+            evidence = ""
+            if has_query and val.internal_metadata_text:
+                matched_meta, excerpt = match_internal_metadata(val.internal_metadata_text, filename_query)
+                if matched_meta:
+                    mk = FilenameMatchKind.METADATA_EVIDENCE
+                    evidence = excerpt
 
             source = DataSource(
                 kind="runs",
@@ -277,7 +305,7 @@ def carve_raw_volume(
                 runs=((abs_off, carved_size),),
                 real_size=carved_size,
             )
-            candidate = RecoveredFile(
+            cand = RecoveredFile(
                 candidate_id=f"carve_{uuid.uuid4().hex[:12]}",
                 filename=filename,
                 category=final_cat,
@@ -287,15 +315,24 @@ def carve_raw_volume(
                 integrity_score=val.integrity_score,
                 integrity_summary_key=val.summary_key,
                 integrity_summary_params=val.summary_params,
-                original_location="",  # Unknown for raw carved files
+                original_location="",
                 discovery_method="carved",
                 source=source,
                 dedup_key=f"carve:{abs_off}:{carved_size}",
+                match_kind=mk,
+                has_content=True,
+                sheet_names=val.sheet_names,
+                evidence_note=evidence,
             )
-            results.append(candidate)
+            mc, conf, prev_ok = classify_candidate(cand, filename_query)
+            cand.match_classification = mc
+            cand.confidence = conf
+            cand.preview_available = prev_ok
+
+            results.append(cand)
             last_carved_end = abs_off + carved_size
             if on_found:
-                on_found(candidate)
+                on_found(cand)
 
         pos += min(chunk_size, len(buf))
         if progress_cb:

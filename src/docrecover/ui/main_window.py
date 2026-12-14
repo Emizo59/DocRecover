@@ -60,6 +60,7 @@ class MainWindow(QMainWindow):
         settings: Optional[AppSettings] = None,
         auto_drive: str = "",
         auto_types: Optional[tuple[FileCategory, ...]] = None,
+        auto_query: str = "",
         auto_start: bool = False,
         auto_deep: bool = False,
         load_drives_sync: bool = False,
@@ -74,6 +75,7 @@ class MainWindow(QMainWindow):
         self._drives: list[DriveInfo] = []
         self._last_scan_drive: Optional[DriveInfo] = None
         self._last_scan_categories: tuple[FileCategory, ...] = ALL_CATEGORIES
+        self._last_scan_query: str = ""
         self._last_scan_files: list[RecoveredFile] = []
 
         self._drive_worker: Optional[DriveListWorker] = None
@@ -87,6 +89,7 @@ class MainWindow(QMainWindow):
 
         self._auto_drive = auto_drive
         self._auto_types = auto_types
+        self._auto_query = auto_query
         self._auto_start = auto_start
         self._auto_deep = auto_deep
 
@@ -336,6 +339,9 @@ class MainWindow(QMainWindow):
         self.home_view.set_drives(self._drives, preserve_selection=True)
 
         # Handle UAC relaunch autostart arguments if provided
+        if self._auto_query:
+            self.home_view.set_filename_query(self._auto_query)
+            self._auto_query = ""
         if self._auto_types:
             self.home_view.set_selected_categories(self._auto_types)
             self._auto_types = None
@@ -352,6 +358,7 @@ class MainWindow(QMainWindow):
                         ScanConfig(
                             drive=drv,
                             categories=cats,
+                            filename_query=self.home_view.filename_query(),
                             deep_scan=self._auto_deep or self._settings.deep_scan_default,
                             include_invalid=self._settings.include_invalid,
                             max_carve_size_mb=self._settings.max_carve_size_mb,
@@ -413,6 +420,9 @@ class MainWindow(QMainWindow):
         cats = self.home_view.selected_categories()
         if cats:
             args.extend(["--types", ",".join(c.value for c in cats)])
+        q = self.home_view.filename_query() or self._last_scan_query
+        if q:
+            args.extend(["--query", q])
         if relaunch_as_admin(args):
             self.close()
         else:
@@ -423,10 +433,14 @@ class MainWindow(QMainWindow):
             )
 
     # ------------------------------------------------------------------ Scanning (Step 3)
-    def _on_start_scan_requested(self, drive: DriveInfo, categories: tuple[FileCategory, ...]) -> None:
+    def _on_start_scan_requested(
+        self,
+        drive: DriveInfo,
+        categories: tuple[FileCategory, ...],
+        filename_query: str = "",
+    ) -> None:
         recycle_only = False
         if not drive.is_image_file and not self._elevated:
-            # Friendly 1-click UAC permission dialog (zero CMD/PowerShell!)
             drv_disp = f"{drive.volume_name or self._tr.t('drive_default_name')} ({drive.drive_letter})"
             if self._tr.is_rtl:
                 drv_disp = f"{drive.volume_name or self._tr.t('drive_default_name')} {ltr_isolate('(' + drive.drive_letter + ')')}"
@@ -454,6 +468,8 @@ class MainWindow(QMainWindow):
                     ",".join(c.value for c in categories),
                     "--autostart",
                 ]
+                if filename_query:
+                    args.extend(["--query", filename_query])
                 if self._settings.deep_scan_default:
                     args.append("--deep")
                 if relaunch_as_admin(args):
@@ -471,6 +487,7 @@ class MainWindow(QMainWindow):
         config = ScanConfig(
             drive=drive,
             categories=categories,
+            filename_query=filename_query,
             deep_scan=self._settings.deep_scan_default and not recycle_only,
             include_invalid=self._settings.include_invalid,
             max_carve_size_mb=self._settings.max_carve_size_mb,
@@ -490,6 +507,8 @@ class MainWindow(QMainWindow):
                 "--autostart",
                 "--deep",
             ]
+            if self._last_scan_query:
+                args.extend(["--query", self._last_scan_query])
             if relaunch_as_admin(args):
                 self.close()
             return
@@ -497,6 +516,7 @@ class MainWindow(QMainWindow):
         config = ScanConfig(
             drive=self._last_scan_drive,
             categories=self._last_scan_categories,
+            filename_query=self._last_scan_query,
             deep_scan=True,
             include_invalid=self._settings.include_invalid,
             max_carve_size_mb=self._settings.max_carve_size_mb,
@@ -506,6 +526,7 @@ class MainWindow(QMainWindow):
     def _begin_scan(self, config: ScanConfig) -> None:
         self._last_scan_drive = config.drive
         self._last_scan_categories = config.categories
+        self._last_scan_query = config.filename_query
         self._live_found_total = 0
         self._live_found_by_cat = {c: 0 for c in ALL_CATEGORIES}
 
@@ -560,6 +581,7 @@ class MainWindow(QMainWindow):
             files=self._last_scan_files,
             limited_notice=summary.limited_permissions_notice,
             deep_scan_ran=summary.deep_scan_ran,
+            filename_query=summary.filename_query,
         )
         self._go_to_results()
 
@@ -583,9 +605,14 @@ class MainWindow(QMainWindow):
         dlg.exec()
 
     # ------------------------------------------------------------------ Recovery (Step 5)
-    def _start_recovery(self, selected: list[RecoveredFile], dest_dir: str) -> None:
+    def _start_recovery(self, selected: list[RecoveredFile], dest_dir: str, overwrite_existing: bool = False) -> None:
         self.recover_view.show_progress(len(selected))
-        self._recovery_worker = RecoveryWorker(selected, dest_dir, self)
+        self._recovery_worker = RecoveryWorker(
+            selected,
+            dest_dir,
+            overwrite_existing=overwrite_existing,
+            parent=self,
+        )
         self._recovery_worker.progress_updated.connect(self.recover_view.update_progress)
         self._recovery_worker.recovery_finished.connect(self._on_recovery_finished)
         self._recovery_worker.start()

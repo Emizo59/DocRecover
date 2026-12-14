@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "docrecover"
-version = "1.0.0"
+version = "1.1.0"
 description = "Simple Windows Document Recovery GUI for Word, Excel, PDF, and PowerPoint files"
 requires-python = ">=3.10"
 dependencies = [
@@ -13,6 +13,7 @@ dependencies = [
     "pypdf>=4.0.0",
     "pypdfium2>=4.20.0",
     "openpyxl>=3.1.0",
+    "xlrd>=2.0.1",
     "Pillow>=10.0.0",
 ]
 

@@ -17,6 +17,7 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--drive", default="")
     parser.add_argument("--types", default="")
+    parser.add_argument("--query", default="")
     parser.add_argument("--autostart", action="store_true")
     parser.add_argument("--deep", action="store_true")
     args, _unknown = parser.parse_known_args(argv)
@@ -52,6 +53,7 @@ def main(argv: list[str] | None = None) -> int:
     window = MainWindow(
         auto_drive=ns.drive,
         auto_types=_parse_categories(ns.types),
+        auto_query=ns.query,
         auto_start=ns.autostart,
         auto_deep=ns.deep,
     )

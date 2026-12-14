@@ -1,8 +1,10 @@
-"""Real structural and integrity validation for Word, Excel, PDF, and PowerPoint documents."""
+"""Real structural and integrity validation for Word, Excel (.xlsx/.xlsm/.xls/.csv), PDF, and PowerPoint."""
 
 from __future__ import annotations
 
+import csv
 import io
+import re
 import struct
 import xml.etree.ElementTree as ET
 import zipfile
@@ -18,7 +20,6 @@ OLE2_MAGIC = b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1"
 def _is_all_zero(data: bytes) -> bool:
     if not data:
         return True
-    # Sample start, middle, end first for speed
     sample = data[:4096]
     if any(sample):
         return False
@@ -30,7 +31,10 @@ def validate_document_bytes(
     expected_ext: str = "",
     expected_category: Optional[FileCategory] = None,
 ) -> ValidationResult:
-    """Validate document bytes and return truthful RecoveryStatus + integrity score (0..100)."""
+    """Validate document bytes and return truthful RecoveryStatus + integrity score (0..100).
+
+    Never fabricates or synthesizes missing document content.
+    """
     if not data or _is_all_zero(data):
         return ValidationResult(
             status=RecoveryStatus.INVALID,
@@ -42,13 +46,15 @@ def validate_document_bytes(
 
     ext = expected_ext.lower().lstrip(".")
 
-    # Route by expected format first, then fallback to content signature detection
+    if ext == "csv":
+        return _validate_csv(data)
+
     if ext == "pdf" or expected_category == FileCategory.PDF or b"%PDF-" in data[:1024]:
         if ext in ("", "pdf") or expected_category == FileCategory.PDF:
             return _validate_pdf(data)
 
-    if ext in ("docx", "xlsx", "pptx") or data.startswith(ZIP_MAGIC):
-        if ext in ("", "docx", "xlsx", "pptx"):
+    if ext in ("docx", "xlsx", "xlsm", "pptx") or data.startswith(ZIP_MAGIC):
+        if ext in ("", "docx", "xlsx", "xlsm", "pptx"):
             return _validate_ooxml(data, ext)
 
     if ext in ("doc", "xls", "ppt") or data.startswith(OLE2_MAGIC):
@@ -58,7 +64,7 @@ def validate_document_bytes(
     # Signature mismatch with expected extension
     if ext == "pdf":
         return _validate_pdf(data)
-    if ext in ("docx", "xlsx", "pptx"):
+    if ext in ("docx", "xlsx", "xlsm", "pptx"):
         return _validate_ooxml(data, ext)
     if ext in ("doc", "xls", "ppt"):
         return _validate_ole2(data, ext)
@@ -72,15 +78,180 @@ def validate_document_bytes(
     )
 
 
-def _detect_ooxml_type_from_names(names: set[str]) -> tuple[Optional[FileCategory], str]:
+def _detect_ooxml_type_from_names(
+    names: set[str],
+    content_types_bytes: Optional[bytes] = None,
+) -> tuple[Optional[FileCategory], str]:
     lower_names = {n.lower() for n in names}
     if any(n.startswith("word/") for n in lower_names):
         return FileCategory.WORD, "docx"
     if any(n.startswith("xl/") for n in lower_names):
-        return FileCategory.EXCEL, "xlsx"
+        is_macro = "xl/vbaproject.bin" in lower_names
+        if not is_macro and content_types_bytes and b"macroenabled" in content_types_bytes.lower():
+            is_macro = True
+        return FileCategory.EXCEL, ("xlsm" if is_macro else "xlsx")
     if any(n.startswith("ppt/") for n in lower_names):
         return FileCategory.POWERPOINT, "pptx"
     return None, ""
+
+
+def _extract_ooxml_core_metadata(zf: zipfile.ZipFile) -> str:
+    """Extract literal title/subject/description/keywords from docProps/core.xml when present."""
+    parts: list[str] = []
+    for name in zf.namelist():
+        if name.lower() == "docprops/core.xml":
+            try:
+                root = ET.fromstring(zf.read(name))
+                for elem in root.iter():
+                    tag = elem.tag.split("}")[-1].lower()
+                    if tag in ("title", "subject", "description", "keywords") and elem.text:
+                        txt = elem.text.strip()
+                        if txt:
+                            parts.append(txt)
+            except Exception:
+                pass
+            break
+    return " | ".join(parts)
+
+
+def _validate_excel_ooxml_deep(
+    data: bytes,
+    zf: zipfile.ZipFile,
+    names: set[str],
+    detected_ext: str,
+    valid_entries: int,
+    total_entries: int,
+) -> ValidationResult:
+    """Deep integrity verification for .xlsx and .xlsm workbooks (ZIP, rels, worksheets, cells & formulas)."""
+    lower_map = {n.lower(): n for n in names}
+    meta_parts: list[str] = []
+    core_meta = _extract_ooxml_core_metadata(zf)
+    if core_meta:
+        meta_parts.append(core_meta)
+
+    # 1. Verify [Content_Types].xml & workbook.xml
+    has_ct = "[content_types].xml" in lower_map
+    has_wb = "xl/workbook.xml" in lower_map
+    ct_ok = False
+    wb_ok = False
+    if has_ct:
+        try:
+            ET.fromstring(zf.read(lower_map["[content_types].xml"]))
+            ct_ok = True
+        except Exception:
+            ct_ok = False
+    if has_wb:
+        try:
+            ET.fromstring(zf.read(lower_map["xl/workbook.xml"]))
+            wb_ok = True
+        except Exception:
+            wb_ok = False
+
+    # 2. Verify relationships (_rels/.rels and xl/_rels/workbook.xml.rels)
+    rels_ok = True
+    for rel_key in ("_rels/.rels", "xl/_rels/workbook.xml.rels"):
+        if rel_key in lower_map:
+            try:
+                ET.fromstring(zf.read(lower_map[rel_key]))
+            except Exception:
+                rels_ok = False
+        else:
+            rels_ok = False
+
+    # 3. Verify worksheet XML files (xl/worksheets/sheet*.xml)
+    sheet_entries = [
+        orig for low, orig in lower_map.items()
+        if re.match(r"^xl/worksheets/[^/]+\.xml$", low)
+    ]
+    valid_sheets = 0
+    for s_entry in sheet_entries:
+        try:
+            ET.fromstring(zf.read(s_entry))
+            valid_sheets += 1
+        except Exception:
+            continue
+
+    # 4. Attempt real openpyxl parse: read actual sheet names, cells, and formulas
+    openpyxl_ok = False
+    sheet_names: tuple[str, ...] = ()
+    cell_count = 0
+    formula_count = 0
+    try:
+        import openpyxl
+
+        wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=False)
+        try:
+            sheet_names = tuple(wb.sheetnames)
+            if sheet_names:
+                meta_parts.extend(sheet_names)
+            for sname in wb.sheetnames[:12]:
+                ws = wb[sname]
+                for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
+                    if r_idx >= 500:
+                        break
+                    for val in row[:60]:
+                        if val is not None and val != "":
+                            cell_count += 1
+                            if isinstance(val, str) and val.startswith("="):
+                                formula_count += 1
+            openpyxl_ok = len(sheet_names) > 0
+        finally:
+            wb.close()
+    except Exception:
+        openpyxl_ok = False
+
+    ratio = valid_entries / max(1, total_entries)
+    internal_meta = " | ".join(meta_parts)
+
+    if (
+        ct_ok
+        and wb_ok
+        and rels_ok
+        and valid_sheets >= 1
+        and valid_sheets == len(sheet_entries)
+        and openpyxl_ok
+        and ratio >= 0.95
+    ):
+        return ValidationResult(
+            status=RecoveryStatus.FULLY_RECOVERED,
+            integrity_score=100,
+            summary_key="val_excel_valid",
+            summary_params={
+                "sheets": len(sheet_names),
+                "cells": cell_count,
+                "formulas": formula_count,
+            },
+            detected_category=FileCategory.EXCEL,
+            detected_extension=detected_ext,
+            sheet_names=sheet_names,
+            cell_count=cell_count,
+            formula_count=formula_count,
+            internal_metadata_text=internal_meta,
+        )
+
+    if wb_ok or valid_sheets >= 1 or openpyxl_ok or (valid_entries > 0 and ratio >= 0.25):
+        score = max(25, min(92, int(round(ratio * 85)) + (10 if openpyxl_ok else 0)))
+        return ValidationResult(
+            status=RecoveryStatus.PARTIALLY_RECOVERED,
+            integrity_score=min(92, score),
+            summary_key="val_excel_partial",
+            summary_params={"sheets": len(sheet_names) or valid_sheets, "cells": cell_count},
+            detected_category=FileCategory.EXCEL,
+            detected_extension=detected_ext,
+            sheet_names=sheet_names,
+            cell_count=cell_count,
+            formula_count=formula_count,
+            internal_metadata_text=internal_meta,
+        )
+
+    return ValidationResult(
+        status=RecoveryStatus.INVALID,
+        integrity_score=10,
+        summary_key="val_ooxml_invalid",
+        detected_category=FileCategory.EXCEL,
+        detected_extension=detected_ext,
+        internal_metadata_text=internal_meta,
+    )
 
 
 def _validate_ooxml(data: bytes, expected_ext: str) -> ValidationResult:
@@ -97,7 +268,16 @@ def _validate_ooxml(data: bytes, expected_ext: str) -> ValidationResult:
         with zipfile.ZipFile(io.BytesIO(data), "r") as zf:
             infos = zf.infolist()
             names = {info.filename for info in infos}
-            detected_cat, detected_ext = _detect_ooxml_type_from_names(names)
+            ct_bytes: Optional[bytes] = None
+            for info in infos:
+                if info.filename.lower() == "[content_types].xml":
+                    try:
+                        ct_bytes = zf.read(info.filename)
+                    except Exception:
+                        pass
+                    break
+
+            detected_cat, detected_ext = _detect_ooxml_type_from_names(names, ct_bytes)
             if detected_cat is None:
                 return ValidationResult(
                     status=RecoveryStatus.INVALID,
@@ -107,20 +287,16 @@ def _validate_ooxml(data: bytes, expected_ext: str) -> ValidationResult:
                     detected_extension=expected_ext,
                 )
 
-            if expected_ext and detected_ext != expected_ext:
-                # Extension mismatch vs actual OOXML payload — still honor actual detected type
-                pass
-
+            valid_entries = 0
+            total_entries = max(1, len(infos))
             required_xml = {
                 "docx": "word/document.xml",
                 "xlsx": "xl/workbook.xml",
+                "xlsm": "xl/workbook.xml",
                 "pptx": "ppt/presentation.xml",
             }[detected_ext]
-
             has_required = any(n.lower() == required_xml for n in names)
             required_xml_ok = False
-            valid_entries = 0
-            total_entries = max(1, len(infos))
 
             for info in infos:
                 try:
@@ -132,6 +308,18 @@ def _validate_ooxml(data: bytes, expected_ext: str) -> ValidationResult:
                 except Exception:
                     continue
 
+            # Deep Excel workbook validation for .xlsx / .xlsm
+            if detected_cat == FileCategory.EXCEL:
+                return _validate_excel_ooxml_deep(
+                    data=data,
+                    zf=zf,
+                    names=names,
+                    detected_ext=detected_ext,
+                    valid_entries=valid_entries,
+                    total_entries=total_entries,
+                )
+
+            internal_meta = _extract_ooxml_core_metadata(zf)
             ratio = valid_entries / total_entries
             if has_required and required_xml_ok and ratio >= 0.95:
                 return ValidationResult(
@@ -140,6 +328,7 @@ def _validate_ooxml(data: bytes, expected_ext: str) -> ValidationResult:
                     summary_key="val_ooxml_valid",
                     detected_category=detected_cat,
                     detected_extension=detected_ext,
+                    internal_metadata_text=internal_meta,
                 )
 
             if required_xml_ok or (valid_entries > 0 and ratio >= 0.25):
@@ -150,6 +339,7 @@ def _validate_ooxml(data: bytes, expected_ext: str) -> ValidationResult:
                     summary_key="val_ooxml_partial",
                     detected_category=detected_cat,
                     detected_extension=detected_ext,
+                    internal_metadata_text=internal_meta,
                 )
 
             return ValidationResult(
@@ -158,10 +348,10 @@ def _validate_ooxml(data: bytes, expected_ext: str) -> ValidationResult:
                 summary_key="val_ooxml_invalid",
                 detected_category=detected_cat,
                 detected_extension=detected_ext,
+                internal_metadata_text=internal_meta,
             )
 
     except (zipfile.BadZipFile, zlib.error, EOFError, struct.error):
-        # Central directory may be truncated; inspect local file headers directly to detect partial recovery
         return _validate_truncated_ooxml(data, expected_ext)
 
 
@@ -225,6 +415,8 @@ def _validate_truncated_ooxml(data: bytes, expected_ext: str) -> ValidationResul
                 low = decompressed.lower()
                 if b"wordprocessingml" in low or b"/word/document.xml" in low:
                     inferred_cat, inferred_ext = FileCategory.WORD, "docx"
+                elif b"macroenabled" in low and (b"spreadsheetml" in low or b"/xl/workbook.xml" in low):
+                    inferred_cat, inferred_ext = FileCategory.EXCEL, "xlsm"
                 elif b"spreadsheetml" in low or b"/xl/workbook.xml" in low:
                     inferred_cat, inferred_ext = FileCategory.EXCEL, "xlsx"
                 elif b"presentationml" in low or b"/ppt/presentation.xml" in low:
@@ -236,7 +428,7 @@ def _validate_truncated_ooxml(data: bytes, expected_ext: str) -> ValidationResul
     detected_cat, detected_ext = _detect_ooxml_type_from_names(found_names)
     if detected_cat is None:
         detected_cat, detected_ext = inferred_cat, inferred_ext
-    if detected_cat is None and expected_ext in ("docx", "xlsx", "pptx") and "[content_types].xml" in {n.lower() for n in found_names}:
+    if detected_cat is None and expected_ext in ("docx", "xlsx", "xlsm", "pptx") and "[content_types].xml" in {n.lower() for n in found_names}:
         detected_cat, detected_ext = FileCategory.from_extension(expected_ext), expected_ext
 
     if detected_cat is not None and readable_parts >= 1:
@@ -255,6 +447,113 @@ def _validate_truncated_ooxml(data: bytes, expected_ext: str) -> ValidationResul
         summary_key="val_ooxml_invalid",
         detected_category=FileCategory.from_extension(expected_ext),
         detected_extension=expected_ext,
+    )
+
+
+def _validate_csv(data: bytes) -> ValidationResult:
+    """Validate real delimited tabular CSV data (UTF-8 / UTF-16 / Arabic CP1256 / CP1252)."""
+    # Reject binary formats masquerading as CSV
+    if data.startswith(ZIP_MAGIC) or data.startswith(OLE2_MAGIC) or data.startswith(b"%PDF-"):
+        return ValidationResult(
+            status=RecoveryStatus.INVALID,
+            integrity_score=0,
+            summary_key="val_csv_invalid",
+            detected_category=FileCategory.EXCEL,
+            detected_extension="csv",
+        )
+
+    text: Optional[str] = None
+    sample = data[: 2 * 1024 * 1024]
+    encodings = ("utf-8-sig", "utf-8", "utf-16", "cp1256", "cp1252")
+    for enc in encodings:
+        try:
+            decoded = sample.decode(enc)
+            if enc != "utf-16" and "\x00" in decoded:
+                continue
+            text = decoded
+            break
+        except UnicodeDecodeError:
+            continue
+
+    if not text or not text.strip():
+        return ValidationResult(
+            status=RecoveryStatus.INVALID,
+            integrity_score=0,
+            summary_key="val_csv_invalid",
+            detected_category=FileCategory.EXCEL,
+            detected_extension="csv",
+        )
+
+    # Reject binary noise (high control character ratio)
+    ctrl_count = sum(1 for ch in text[:4096] if ord(ch) < 32 and ch not in ("\r", "\n", "\t"))
+    if len(text[:4096]) > 0 and (ctrl_count / len(text[:4096])) > 0.05:
+        return ValidationResult(
+            status=RecoveryStatus.INVALID,
+            integrity_score=5,
+            summary_key="val_csv_invalid",
+            detected_category=FileCategory.EXCEL,
+            detected_extension="csv",
+        )
+
+    # Detect delimiter and parse rows
+    delimiter = ","
+    try:
+        dialect = csv.Sniffer().sniff(text[:8192], delimiters=",;\t|")
+        delimiter = dialect.delimiter
+    except Exception:
+        first_line = text.splitlines()[0] if text.splitlines() else ""
+        for cand in (",", ";", "\t"):
+            if cand in first_line:
+                delimiter = cand
+                break
+
+    rows: list[list[str]] = []
+    try:
+        reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+        for idx, row in enumerate(reader):
+            if idx >= 500:
+                break
+            if any(c.strip() for c in row):
+                rows.append(row)
+    except Exception:
+        return ValidationResult(
+            status=RecoveryStatus.INVALID,
+            integrity_score=10,
+            summary_key="val_csv_invalid",
+            detected_category=FileCategory.EXCEL,
+            detected_extension="csv",
+        )
+
+    if not rows:
+        return ValidationResult(
+            status=RecoveryStatus.INVALID,
+            integrity_score=0,
+            summary_key="val_csv_invalid",
+            detected_category=FileCategory.EXCEL,
+            detected_extension="csv",
+        )
+
+    max_cols = max(len(r) for r in rows)
+    cell_count = sum(sum(1 for c in r if c.strip()) for r in rows)
+    if max_cols >= 2 and len(rows) >= 1:
+        return ValidationResult(
+            status=RecoveryStatus.FULLY_RECOVERED,
+            integrity_score=100,
+            summary_key="val_csv_valid",
+            summary_params={"rows": len(rows), "cols": max_cols},
+            detected_category=FileCategory.EXCEL,
+            detected_extension="csv",
+            cell_count=cell_count,
+        )
+
+    return ValidationResult(
+        status=RecoveryStatus.PARTIALLY_RECOVERED,
+        integrity_score=65,
+        summary_key="val_csv_valid",
+        summary_params={"rows": len(rows), "cols": max_cols},
+        detected_category=FileCategory.EXCEL,
+        detected_extension="csv",
+        cell_count=cell_count,
     )
 
 
@@ -305,7 +604,6 @@ def _validate_pdf(data: bytes) -> ValidationResult:
                 detected_extension="pdf",
             )
 
-        # Verify at least first page (and sample pages) can be resolved
         readable_pages = 0
         sample_indices = list(range(min(page_count, 5)))
         if page_count > 5:
@@ -343,7 +641,6 @@ def _validate_pdf(data: bytes) -> ValidationResult:
     except Exception:
         pass
 
-    # Fallback check: valid PDF header + internal PDF objects -> partial
     if b"obj" in pdf_bytes[:65536] and b"endobj" in pdf_bytes:
         return ValidationResult(
             status=RecoveryStatus.PARTIALLY_RECOVERED,
@@ -381,10 +678,8 @@ def parse_ole2_directory_names(data: bytes) -> tuple[bool, set[str], int]:
         num_fat_sectors = struct.unpack_from("<I", data, 0x2C)[0]
         first_dir_sector = struct.unpack_from("<I", data, 0x30)[0]
 
-        # Read first FAT sectors from DIFAT in header (up to 109 entries at offset 0x4C)
         difat = struct.unpack_from("<109I", data, 0x4C)
         fat: list[int] = []
-        max_sector_in_file = (len(data) - 512) // sector_size
 
         for sec_id in difat[: min(num_fat_sectors, 109)]:
             if sec_id >= 0xFFFFFFFC:
@@ -395,7 +690,6 @@ def parse_ole2_directory_names(data: bytes) -> tuple[bool, set[str], int]:
             entries = struct.unpack_from(f"<{sector_size // 4}I", data, sec_offset)
             fat.extend(entries)
 
-        # Follow directory sector chain (capped at 64 sectors to stay safe against loops)
         names: set[str] = set()
         visited: set[int] = set()
         curr = first_dir_sector
@@ -429,10 +723,9 @@ def parse_ole2_directory_names(data: bytes) -> tuple[bool, set[str], int]:
             else:
                 break
 
-        # Also estimate file size from highest allocated FAT sector
         highest_alloc = 0
         for idx, val in enumerate(fat):
-            if val != 0xFFFFFFFF:  # FREESECT
+            if val != 0xFFFFFFFF:
                 highest_alloc = idx
         if highest_alloc > 0:
             max_needed_bytes = max(max_needed_bytes, 512 + (highest_alloc + 1) * sector_size)
@@ -440,6 +733,57 @@ def parse_ole2_directory_names(data: bytes) -> tuple[bool, set[str], int]:
         return True, names, max_needed_bytes
     except Exception:
         return False, set(), 0
+
+
+def _validate_xls_binary_deep(data: bytes, expected_min_bytes: int) -> ValidationResult:
+    """Validate legacy binary .xls BIFF workbook structure using xlrd."""
+    try:
+        import xlrd
+
+        wb = xlrd.open_workbook(file_contents=data, on_demand=False)
+        sheet_names = tuple(wb.sheet_names())
+        cell_count = 0
+        for idx in range(min(wb.nsheets, 12)):
+            sh = wb.sheet_by_index(idx)
+            for r in range(min(sh.nrows, 500)):
+                for c in range(min(sh.ncols, 60)):
+                    val = sh.cell_value(r, c)
+                    if val != "" and val is not None:
+                        cell_count += 1
+        meta_text = " | ".join(sheet_names)
+        if sheet_names:
+            return ValidationResult(
+                status=RecoveryStatus.FULLY_RECOVERED,
+                integrity_score=100,
+                summary_key="val_excel_valid",
+                summary_params={"sheets": len(sheet_names), "cells": cell_count, "formulas": 0},
+                detected_category=FileCategory.EXCEL,
+                detected_extension="xls",
+                sheet_names=sheet_names,
+                cell_count=cell_count,
+                internal_metadata_text=meta_text,
+            )
+    except Exception:
+        pass
+
+    # xlrd failed to fully parse — check if OLE2 Workbook stream exists partially
+    if expected_min_bytes > 0 and len(data) < int(expected_min_bytes * 0.85):
+        ratio = max(0.30, min(0.80, len(data) / expected_min_bytes))
+        return ValidationResult(
+            status=RecoveryStatus.PARTIALLY_RECOVERED,
+            integrity_score=int(round(ratio * 100)),
+            summary_key="val_ole_partial",
+            detected_category=FileCategory.EXCEL,
+            detected_extension="xls",
+        )
+
+    return ValidationResult(
+        status=RecoveryStatus.PARTIALLY_RECOVERED,
+        integrity_score=45,
+        summary_key="val_ole_partial",
+        detected_category=FileCategory.EXCEL,
+        detected_extension="xls",
+    )
 
 
 def _validate_ole2(data: bytes, expected_ext: str) -> ValidationResult:
@@ -465,7 +809,6 @@ def _validate_ole2(data: bytes, expected_ext: str) -> ValidationResult:
         detected_cat, detected_ext = FileCategory.POWERPOINT, "ppt"
 
     if detected_cat is None:
-        # Valid OLE2 container, maybe directory was partially overwritten
         if expected_ext in ("doc", "xls", "ppt") and len(data) >= 2048:
             return ValidationResult(
                 status=RecoveryStatus.PARTIALLY_RECOVERED,
@@ -482,7 +825,9 @@ def _validate_ole2(data: bytes, expected_ext: str) -> ValidationResult:
             detected_extension=expected_ext,
         )
 
-    # Check truncation against expected allocated bytes
+    if detected_ext == "xls":
+        return _validate_xls_binary_deep(data, expected_min_bytes)
+
     if expected_min_bytes > 0 and len(data) < int(expected_min_bytes * 0.85):
         ratio = max(0.30, min(0.84, len(data) / expected_min_bytes))
         return ValidationResult(

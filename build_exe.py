@@ -100,6 +100,8 @@ def build_exe(package: bool = False) -> int:
         "win32file",
         "--hidden-import",
         "pywintypes",
+        "--hidden-import",
+        "xlrd",
         str(ROOT / "run.py"),
     ]
     print("Running:", " ".join(cmd))

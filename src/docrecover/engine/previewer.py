@@ -1,7 +1,8 @@
-"""In-memory, strictly read-only document preview generator for PDF, Word, Excel, and PowerPoint."""
+"""In-memory, strictly read-only document preview generator for PDF, Word, Excel (.xlsx/.xlsm/.xls/.csv), and PowerPoint."""
 
 from __future__ import annotations
 
+import csv
 import html
 import io
 import re
@@ -56,6 +57,9 @@ def render_pdf_page_png(pdf_bytes: bytes, page_index: int, scale: float = 1.6) -
 
 def generate_preview(candidate: RecoveredFile, slide_label_template: str = "Slide {num}") -> DocumentPreview:
     """Load candidate bytes strictly in memory and produce a safe preview payload."""
+    if not candidate.has_content or candidate.source.kind == "none":
+        return DocumentPreview(kind="unavailable", reason_key="preview_unavailable_no_content")
+
     if candidate.status == RecoveryStatus.INVALID:
         return DocumentPreview(kind="unavailable", reason_key="preview_unavailable_invalid")
 
@@ -72,8 +76,12 @@ def generate_preview(candidate: RecoveredFile, slide_label_template: str = "Slid
             return _preview_docx(data)
         return _preview_legacy_text(data)
     if candidate.category == FileCategory.EXCEL:
-        if ext == "xlsx":
+        if ext in ("xlsx", "xlsm"):
             return _preview_xlsx(data)
+        if ext == "xls":
+            return _preview_xls(data)
+        if ext == "csv":
+            return _preview_csv(data)
         return _preview_legacy_text(data)
     if candidate.category == FileCategory.POWERPOINT:
         if ext == "pptx":
@@ -87,7 +95,6 @@ def _preview_pdf(data: bytes) -> DocumentPreview:
     header_pos = data.find(b"%PDF-", 0, 1024)
     pdf_bytes = data[header_pos:] if header_pos >= 0 else data
 
-    # Check encryption first via pypdf
     fallback_text = ""
     pypdf_pages = 0
     try:
@@ -109,7 +116,6 @@ def _preview_pdf(data: bytes) -> DocumentPreview:
     except Exception:
         pass
 
-    # Prefer visual page rendering via pypdfium2
     try:
         import pypdfium2 as pdfium
 
@@ -169,7 +175,6 @@ def _preview_docx(data: bytes) -> DocumentPreview:
             if not para_text:
                 continue
             total_chars += len(para_text)
-            # Detect heading styles
             style_el = child.find(f"{w_ns}pPr/{w_ns}pStyle")
             style_val = (style_el.attrib.get(f"{w_ns}val", "") if style_el is not None else "").lower()
             safe = html.escape(para_text)
@@ -209,38 +214,136 @@ def _preview_docx(data: bytes) -> DocumentPreview:
 
 
 def _preview_xlsx(data: bytes) -> DocumentPreview:
+    """Preview .xlsx and .xlsm workbooks, showing cached values and falling back to formulas when needed."""
     try:
         import openpyxl
 
-        wb = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        wb_val = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=True)
+        wb_frm = openpyxl.load_workbook(io.BytesIO(data), read_only=True, data_only=False)
     except Exception:
         return DocumentPreview(kind="unavailable", reason_key="preview_unavailable_generic")
 
     sheets: list[tuple[str, list[list[str]]]] = []
     truncated = False
     try:
-        for name in wb.sheetnames[:10]:
-            ws = wb[name]
+        for name in wb_val.sheetnames[:10]:
+            ws_val = wb_val[name]
+            ws_frm = wb_frm[name]
             rows: list[list[str]] = []
-            for r_idx, row in enumerate(ws.iter_rows(values_only=True)):
+            for r_idx, (row_v, row_f) in enumerate(
+                zip(ws_val.iter_rows(values_only=True), ws_frm.iter_rows(values_only=True))
+            ):
                 if r_idx >= _MAX_EXCEL_ROWS:
                     truncated = True
                     break
-                cells = ["" if v is None else str(v) for v in row[:_MAX_EXCEL_COLS]]
-                if len(row) > _MAX_EXCEL_COLS:
+                cells: list[str] = []
+                limit = min(max(len(row_v), len(row_f)), _MAX_EXCEL_COLS)
+                if max(len(row_v), len(row_f)) > _MAX_EXCEL_COLS:
                     truncated = True
+                for c_idx in range(limit):
+                    v = row_v[c_idx] if c_idx < len(row_v) else None
+                    f = row_f[c_idx] if c_idx < len(row_f) else None
+                    if v is not None:
+                        cells.append(str(v))
+                    elif f is not None:
+                        cells.append(str(f))
+                    else:
+                        cells.append("")
                 rows.append(cells)
-            # Trim trailing empty rows
             while rows and all(c == "" for c in rows[-1]):
                 rows.pop()
             sheets.append((name, rows))
     finally:
-        wb.close()
+        wb_val.close()
+        wb_frm.close()
 
     if not sheets:
         return DocumentPreview(kind="unavailable", reason_key="preview_unavailable_generic")
 
     return DocumentPreview(kind="table", sheets=sheets, truncated=truncated)
+
+
+def _preview_xls(data: bytes) -> DocumentPreview:
+    """Preview legacy binary .xls workbooks as tabbed spreadsheet grids via xlrd."""
+    try:
+        import xlrd
+
+        wb = xlrd.open_workbook(file_contents=data)
+        sheets: list[tuple[str, list[list[str]]]] = []
+        truncated = False
+        for s_idx in range(min(wb.nsheets, 10)):
+            sh = wb.sheet_by_index(s_idx)
+            max_r = min(sh.nrows, _MAX_EXCEL_ROWS)
+            max_c = min(sh.ncols, _MAX_EXCEL_COLS)
+            if sh.nrows > _MAX_EXCEL_ROWS or sh.ncols > _MAX_EXCEL_COLS:
+                truncated = True
+            rows: list[list[str]] = []
+            for r in range(max_r):
+                row_vals: list[str] = []
+                for c in range(max_c):
+                    val = sh.cell_value(r, c)
+                    if isinstance(val, float) and val.is_integer():
+                        row_vals.append(str(int(val)))
+                    else:
+                        row_vals.append("" if val is None else str(val))
+                rows.append(row_vals)
+            while rows and all(c == "" for c in rows[-1]):
+                rows.pop()
+            sheets.append((sh.name, rows))
+
+        if sheets:
+            return DocumentPreview(kind="table", sheets=sheets, truncated=truncated)
+    except Exception:
+        pass
+    return _preview_legacy_text(data)
+
+
+def _preview_csv(data: bytes) -> DocumentPreview:
+    """Preview .csv tabular files as a clean spreadsheet grid."""
+    text: Optional[str] = None
+    sample = data[: 2 * 1024 * 1024]
+    for enc in ("utf-8-sig", "utf-8", "utf-16", "cp1256", "cp1252"):
+        try:
+            decoded = sample.decode(enc)
+            if enc != "utf-16" and "\x00" in decoded:
+                continue
+            text = decoded
+            break
+        except UnicodeDecodeError:
+            continue
+
+    if not text:
+        return DocumentPreview(kind="unavailable", reason_key="preview_unavailable_generic")
+
+    delimiter = ","
+    try:
+        dialect = csv.Sniffer().sniff(text[:8192], delimiters=",;\t|")
+        delimiter = dialect.delimiter
+    except Exception:
+        first_line = text.splitlines()[0] if text.splitlines() else ""
+        for cand in (",", ";", "\t"):
+            if cand in first_line:
+                delimiter = cand
+                break
+
+    rows: list[list[str]] = []
+    truncated = False
+    try:
+        reader = csv.reader(io.StringIO(text), delimiter=delimiter)
+        for r_idx, row in enumerate(reader):
+            if r_idx >= _MAX_EXCEL_ROWS:
+                truncated = True
+                break
+            if len(row) > _MAX_EXCEL_COLS:
+                truncated = True
+            rows.append(row[:_MAX_EXCEL_COLS])
+    except Exception:
+        return DocumentPreview(kind="unavailable", reason_key="preview_unavailable_generic")
+
+    if not rows:
+        return DocumentPreview(kind="unavailable", reason_key="preview_unavailable_generic")
+
+    return DocumentPreview(kind="table", sheets=[("CSV", rows)], truncated=truncated)
 
 
 def _slide_sort_key(name: str) -> int:
@@ -301,7 +404,6 @@ def _preview_legacy_text(data: bytes) -> DocumentPreview:
     """Extract clean readable UTF-16LE / ASCII text snippets from legacy .doc/.xls/.ppt OLE2 binaries."""
     snippets: list[str] = []
 
-    # Extract UTF-16LE readable strings (common in Word/PowerPoint/Excel OLE2 streams, including Arabic!)
     utf16_pattern = re.compile(rb"(?:(?:[\x20-\x7E\x0A\x0D]\x00)|(?:[\x00-\xFF]\x06)){6,}")
     for match in utf16_pattern.finditer(data[: 2 * 1024 * 1024]):
         try:
@@ -315,7 +417,6 @@ def _preview_legacy_text(data: bytes) -> DocumentPreview:
             break
 
     if not snippets:
-        # Fallback ASCII printable strings
         ascii_pattern = re.compile(rb"[\x20-\x7E]{8,}")
         for match in ascii_pattern.finditer(data[: 2 * 1024 * 1024]):
             text = match.group(0).decode("ascii", errors="ignore").strip()

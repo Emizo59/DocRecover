@@ -1,4 +1,4 @@
-"""Home View: Step 1 (Select Drive), Step 2 (Choose File Types), and prominent Start Scan action."""
+"""Home View: Prominent Filename Search, Step 1 (Select Drive + SSD TRIM notice), Step 2 (File Types), Step 3 (Search/Start Scan)."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLineEdit,
     QPushButton,
     QScrollArea,
     QVBoxLayout,
@@ -26,10 +27,10 @@ from docrecover.ui.widgets.type_card import FileTypeCard
 
 
 class HomeView(QWidget):
-    """Beginner-friendly home screen containing only essential actions."""
+    """Beginner-friendly home screen with optional exact filename search and essential recovery steps."""
 
     refresh_drives_requested = Signal()
-    start_scan_requested = Signal(object, object)  # (DriveInfo, tuple[FileCategory, ...])
+    start_scan_requested = Signal(object, object, str)  # (DriveInfo, tuple[FileCategory, ...], filename_query)
     view_last_results_requested = Signal()
     selection_changed = Signal(bool, bool)  # (has_drive, has_types)
 
@@ -41,13 +42,11 @@ class HomeView(QWidget):
         self._drive_cards: list[DriveCard] = []
         self._selected_drive: Optional[DriveInfo] = None
         self._last_results_count: int = 0
-        self._grid_cols: int = 3
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         outer.setSpacing(0)
 
-        # Scrollable main content
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
         scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -68,6 +67,31 @@ class HomeView(QWidget):
         intro_box.addWidget(self._heading)
         intro_box.addWidget(self._subheading)
         body.addLayout(intro_box)
+
+        # --- Prominent Filename Search Card ---
+        search_card = QFrame()
+        search_card.setObjectName("Card")
+        sc_layout = QVBoxLayout(search_card)
+        sc_layout.setContentsMargins(18, 12, 18, 12)
+        sc_layout.setSpacing(6)
+
+        self._search_title = QLabel()
+        self._search_title.setObjectName("SectionTitle")
+        sc_layout.addWidget(self._search_title)
+
+        self._filename_input = QLineEdit()
+        self._filename_input.setClearButtonEnabled(True)
+        self._filename_input.setMinimumHeight(40)
+        self._filename_input.setStyleSheet("font-size: 14px; font-weight: 600;")
+        self._filename_input.textChanged.connect(self._on_query_changed)
+        self._filename_input.returnPressed.connect(self._on_start_clicked)
+        sc_layout.addWidget(self._filename_input)
+
+        self._search_hint = QLabel()
+        self._search_hint.setObjectName("MutedLabel")
+        self._search_hint.setWordWrap(True)
+        sc_layout.addWidget(self._search_hint)
+        body.addWidget(search_card)
 
         # --- Step 1: Select Drive ---
         s1_card = QFrame()
@@ -105,6 +129,22 @@ class HomeView(QWidget):
         self._empty_drives_label.setVisible(False)
         s1_layout.addWidget(self._empty_drives_label)
 
+        # SSD TRIM Warning Banner (automatically shown whenever an SSD/NVMe drive is selected)
+        self._trim_banner = QFrame()
+        self._trim_banner.setObjectName("BannerWarning")
+        tl = QVBoxLayout(self._trim_banner)
+        tl.setContentsMargins(14, 10, 14, 10)
+        tl.setSpacing(3)
+        self._trim_title = QLabel()
+        self._trim_title.setStyleSheet("font-size: 13px; font-weight: 700;")
+        self._trim_body = QLabel()
+        self._trim_body.setWordWrap(True)
+        self._trim_body.setStyleSheet("font-size: 12px;")
+        tl.addWidget(self._trim_title)
+        tl.addWidget(self._trim_body)
+        self._trim_banner.setVisible(False)
+        s1_layout.addWidget(self._trim_banner)
+
         body.addWidget(s1_card)
 
         # --- Step 2: Choose File Types ---
@@ -124,7 +164,6 @@ class HomeView(QWidget):
         s2_titles.addWidget(self._step2_sub)
         s2_layout.addLayout(s2_titles)
 
-        # Master "All Supported Documents" toggle (checked by default)
         self._all_card = FileTypeCard(
             category=None,
             title_key="type_all_docs",
@@ -136,7 +175,6 @@ class HomeView(QWidget):
         self._all_card.toggled.connect(self._on_all_toggled)
         s2_layout.addWidget(self._all_card)
 
-        # Individual document type cards (all checked by default)
         self._type_grid = QGridLayout()
         self._type_grid.setSpacing(12)
         self._type_cards: dict[FileCategory, FileTypeCard] = {}
@@ -167,7 +205,7 @@ class HomeView(QWidget):
         scroll.setWidget(content)
         outer.addWidget(scroll, 1)
 
-        # --- Prominent Bottom Action Bar (Step 3: Start Scan) ---
+        # --- Prominent Bottom Action Bar ---
         bottom_bar = QFrame()
         bottom_bar.setObjectName("BottomActionBar")
         bottom_layout = QHBoxLayout(bottom_bar)
@@ -198,12 +236,18 @@ class HomeView(QWidget):
         self.apply_theme(palette)
         self._update_cta_state()
 
+    def filename_query(self) -> str:
+        """Return exact user-entered query text without spelling alteration."""
+        return self._filename_input.text().strip()
+
+    def set_filename_query(self, query: str) -> None:
+        self._filename_input.setText(query)
+
     def set_drives(self, drives: list[DriveInfo], preserve_selection: bool = True) -> None:
         prev_key = (self._selected_drive.drive_letter, self._selected_drive.root_path) if self._selected_drive else None
         self._drives = list(drives)
         self._selected_drive = None
 
-        # Clear existing cards
         for card in self._drive_cards:
             card.setParent(None)
             card.deleteLater()
@@ -212,6 +256,7 @@ class HomeView(QWidget):
         if not self._drives:
             self._empty_drives_label.setVisible(True)
             self._drives_container.setVisible(False)
+            self._trim_banner.setVisible(False)
             self._update_cta_state()
             return
 
@@ -227,10 +272,10 @@ class HomeView(QWidget):
                 card.set_selected(True)
 
         self._relayout_grids()
+        self._update_trim_banner()
         self._update_cta_state()
 
     def add_or_select_image_drive(self, image_drive: DriveInfo) -> None:
-        # Replace any previous image entry, keep real drives intact
         filtered = [d for d in self._drives if not d.is_image_file]
         filtered.append(image_drive)
         self.set_drives(filtered, preserve_selection=False)
@@ -273,6 +318,14 @@ class HomeView(QWidget):
         self._selected_drive = drive
         for card in self._drive_cards:
             card.set_selected(card.drive.root_path == drive.root_path and card.drive.drive_letter == drive.drive_letter)
+        self._update_trim_banner()
+        self._update_cta_state()
+
+    def _update_trim_banner(self) -> None:
+        show_trim = bool(self._selected_drive and self._selected_drive.is_ssd)
+        self._trim_banner.setVisible(show_trim)
+
+    def _on_query_changed(self, _text: str) -> None:
         self._update_cta_state()
 
     def _on_all_toggled(self, checked: bool) -> None:
@@ -289,7 +342,9 @@ class HomeView(QWidget):
         has_drive = self._selected_drive is not None
         cats = self.selected_categories()
         has_types = len(cats) > 0
+        query = self.filename_query()
         self._start_btn.setEnabled(has_drive and has_types)
+        self._start_btn.setText(self._tr.t("btn_start_search" if query else "btn_start_scan"))
         self.selection_changed.emit(has_drive, has_types)
 
         if not has_drive:
@@ -304,7 +359,13 @@ class HomeView(QWidget):
             else:
                 names = [self._tr.t(f"type_{c.value}") for c in cats]
                 types_str = ", ".join(names)
-            self._hint_label.setText(self._tr.t("home_hint_ready", drive=drv_label, types=types_str))
+            if query:
+                q_disp = ltr_isolate(query) if self._tr.is_rtl else query
+                self._hint_label.setText(
+                    self._tr.t("home_hint_ready_query", drive=drv_label, query=q_disp, types=types_str)
+                )
+            else:
+                self._hint_label.setText(self._tr.t("home_hint_ready", drive=drv_label, types=types_str))
 
     def _format_drive_short(self, drv: DriveInfo) -> str:
         if drv.is_image_file:
@@ -315,7 +376,7 @@ class HomeView(QWidget):
 
     def _on_start_clicked(self) -> None:
         if self._selected_drive and self.selected_categories():
-            self.start_scan_requested.emit(self._selected_drive, self.selected_categories())
+            self.start_scan_requested.emit(self._selected_drive, self.selected_categories(), self.filename_query())
 
     def resizeEvent(self, event: QResizeEvent) -> None:
         super().resizeEvent(event)
@@ -342,6 +403,8 @@ class HomeView(QWidget):
     def apply_theme(self, palette: ThemePalette) -> None:
         self._palette = palette
         self._refresh_btn.setIcon(ui_glyph_icon("refresh", palette.text_primary, 16))
+        self._trim_title.setStyleSheet(f"font-size: 13px; font-weight: 700; color: {palette.warning_fg};")
+        self._trim_body.setStyleSheet(f"font-size: 12px; color: {palette.warning_fg};")
         for card in self._drive_cards:
             card.apply_theme(palette)
         self._all_card.apply_theme(palette)
@@ -351,13 +414,17 @@ class HomeView(QWidget):
     def retranslate(self) -> None:
         self._heading.setText(self._tr.t("home_heading"))
         self._subheading.setText(self._tr.t("home_subheading"))
+        self._search_title.setText(self._tr.t("filename_search_title"))
+        self._filename_input.setPlaceholderText(self._tr.t("filename_search_placeholder"))
+        self._search_hint.setText(self._tr.t("filename_search_hint"))
         self._step1_title.setText(self._tr.t("step1_title"))
         self._step1_sub.setText(self._tr.t("step1_subtitle"))
         self._refresh_btn.setText(self._tr.t("btn_refresh_drives"))
         self._empty_drives_label.setText(self._tr.t("no_drives_found"))
+        self._trim_title.setText(self._tr.t("ssd_trim_warning_title"))
+        self._trim_body.setText(self._tr.t("ssd_trim_warning_body"))
         self._step2_title.setText(self._tr.t("step2_title"))
         self._step2_sub.setText(self._tr.t("step2_subtitle"))
-        self._start_btn.setText(self._tr.t("btn_start_scan"))
         if self._last_results_count > 0:
             self._last_results_btn.setText(self._tr.t("btn_view_last_results", count=self._last_results_count))
         for card in self._drive_cards:
