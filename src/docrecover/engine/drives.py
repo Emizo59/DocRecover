@@ -256,7 +256,7 @@ def is_same_physical_drive(source: DriveInfo, dest_path: str) -> tuple[bool, boo
     dest_disks = get_physical_disks_for_path(dest_path)
 
     if source_disks and dest_disks:
-        same_physical = bool(set(source_disks) & set(dest_disks))
+        same_physical = same_letter or bool(set(source_disks) & set(dest_disks))
         return same_physical, same_letter, dest_disks
 
     # Fallback when physical disk numbers aren't available (e.g., network/virtual mounts)
